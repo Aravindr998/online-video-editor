@@ -11,6 +11,9 @@ const headers = Object.fromEntries(
 export default defineConfig({
   plugins: [react()],
   worker: { format: 'es' },
+  // The default WebGPU build of the speech runtime is over the host's 25 MiB limit per file. This one isn't.
+  resolve: { alias: { 'onnxruntime-web/webgpu': 'onnxruntime-web/jspi' } },
+  optimizeDeps: { exclude: ['@huggingface/transformers', 'onnxruntime-web'] },
   build: { target: 'es2023' },
   preview: { headers },
 })

@@ -1,15 +1,16 @@
-import { Eye, EyeOff, Link2, Link2Off, Magnet, Maximize2, Scissors, Trash2, Volume2, VolumeX, ZoomIn, ZoomOut, FoldHorizontal } from 'lucide-react'
+import { Eye, EyeOff, Link2, Link2Off, Magnet, Maximize2, Scissors, Trash2, Flag, Lock, LockOpen, MoreVertical, Volume2, VolumeX, ZoomIn, ZoomOut, FoldHorizontal } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import {
-  allClips, clipEnd, closeGaps, deleteClips, formatTime, framesToUs, moveClips, setLinked, splitClips, toggleTrack, trimClip,
-  withLinked, type Edge, type Sequence, type Track,
+  addMarker, addTrack, allClips, clipEnd, clipSpeed, duplicateTrack, getEffect, getLayout, getSound, moveToTrack, removeTrack, reorderTrack, slipClips, updateTrack, closeGaps, deleteClips, formatTime, framesToUs, moveClips, setLinked, splitClips, toggleTrack, trimClip,
+  withLinked, type Clip, type Edge, type LibraryItem, type Sequence, type Track,
 } from '@editor/core'
 import useStore, { useActiveSequence } from '../store.ts'
 import { ClipStrip } from './ClipStrip.tsx'
 import { program } from './ProgramMonitor.tsx'
 import { focusMonitor, playhead } from './transport.tsx'
 
-const LANE = { video: 48, audio: 44 }
+const LANE = { video: 48, audio: 44, overlay: 28, effect: 28, layout: 28 }
+const laneHeight = (t: Track) => t.height ?? (t.kind === 'audio' && !t.clips.some((c) => c.assetId) ? 28 : LANE[t.kind])
 const SNAP_PIXELS = 8
 const MAX_SCALE = 24
 const END_SPACE = 60
@@ -17,13 +18,14 @@ const END_SPACE = 60
 /** Zoom commands for the keyboard. */
 export const timelineView = { zoom: (_: number) => {}, fit: () => {} }
 
-type Drag = { kind: 'move' | Edge; id: string; startX: number; before: Sequence; points: number[]; edges: number[]; moved: boolean }
+type Drag = { kind: 'move' | 'slip' | Edge; id: string; startX: number; before: Sequence; points: number[]; edges: number[]; moved: boolean }
 
 export function Timeline({ connected }: { connected: boolean }) {
   const sequence = useActiveSequence()
   const assets = useStore((s) => s.assets)
   const selection = useStore((s) => s.selection)
   const ripple = useStore((s) => s.ripple)
+  const library = useStore((s) => s.library)
   const { edit, previewEdit, commitEdit } = useStore.getState()
   const scroll = useRef<HTMLDivElement>(null)
   const line = useRef<HTMLDivElement>(null)
@@ -99,8 +101,9 @@ export function Timeline({ connected }: { connected: boolean }) {
     program.player?.seek((e.clientX - box.left + scroll.current!.scrollLeft) / scale)
   }
 
-  const startDrag = (e: PointerEvent, kind: Drag['kind'], id: string) => {
-    if (e.button !== 0 || !sequence) return
+  const startDrag = (e: PointerEvent, wanted: Drag['kind'], id: string) => {
+    const kind = wanted === 'move' && e.altKey ? 'slip' : wanted
+    if (e.button !== 0 || !sequence || sequence.tracks.some((t) => t.locked && t.clips.some((c) => c.id === id))) return
     e.stopPropagation()
     focusMonitor('program')
     const linked = withLinked(sequence, [id])
@@ -115,7 +118,7 @@ export function Timeline({ connected }: { connected: boolean }) {
     drag.current = {
       kind, id, startX: e.clientX, before: sequence, moved: false,
       points: [0, playhead.frame, ...allClips(sequence).filter((c) => !moving.has(c.id)).flatMap((c) => [c.startFrame, clipEnd(c)])],
-      edges: kind === 'move'
+      edges: kind === 'slip' ? [] : kind === 'move'
         ? allClips(sequence).filter((c) => moving.has(c.id)).flatMap((c) => [c.startFrame, clipEnd(c)])
         : [kind === 'start' ? clip.startFrame : clipEnd(clip)],
     }
@@ -137,8 +140,11 @@ export function Timeline({ connected }: { connected: boolean }) {
         if (distance < nearest) { nearest = distance; delta = point - edge; snap = point }
       }
     }
-    const next = d.kind === 'move'
-      ? moveClips(d.before, selection, delta)
+    const over = d.kind === 'move' && selection.length === 1
+      ? document.elementsFromPoint(e.clientX, e.clientY).map((el) => (el as HTMLElement).dataset?.track).find(Boolean) : undefined
+    const next = d.kind === 'slip' ? slipClips(d.before, assets, [d.id], -delta)
+      : d.kind === 'move'
+      ? over && !d.before.tracks.find((t) => t.id === over)?.clips.some((c) => c.id === d.id) ? moveClips(moveToTrack(d.before, d.id, over), selection, delta) : moveClips(d.before, selection, delta)
       : trimClip(d.before, assets, d.id, d.kind, delta, ripple)
     setSnapped(snap)
     previewEdit(next)
@@ -166,7 +172,7 @@ export function Timeline({ connected }: { connected: boolean }) {
   }
 
   // Top layer first, as in the picture, then sound.
-  const tracks = [...sequence.tracks.filter((t) => t.kind === 'video').reverse(), ...sequence.tracks.filter((t) => t.kind === 'audio')]
+  const tracks = [...(['layout', 'effect', 'overlay', 'video'] as const).flatMap((kind) => sequence.tracks.filter((t) => t.kind === kind).reverse()), ...sequence.tracks.filter((t) => t.kind === 'audio')]
   const chosen = allClips(sequence).filter((c) => selection.includes(c.id))
   const isLinked = chosen.some((c) => c.linkId && allClips(sequence).some((o) => o !== c && o.linkId === c.linkId))
   const fps = sequence.fps.num / sequence.fps.den
@@ -185,6 +191,10 @@ export function Timeline({ connected }: { connected: boolean }) {
           onClick={() => edit((q) => setLinked(q, selection, !isLinked))}>{isLinked ? <><Link2Off size={14} /> Unlink</> : <><Link2 size={14} /> Link</>}</button>
         <button title="Close every gap that no track uses" onClick={() => edit((q) => closeGaps(q))}><FoldHorizontal size={14} /> Close gaps</button>
         <button aria-pressed={ripple} title="When on, trimming and deleting pull later clips back so no gap is left" onClick={() => useStore.setState({ ripple: !ripple })}><Magnet size={14} /> Ripple</button>
+        <button className="icon" title="Add or remove a marker at the playhead (M)" onClick={() => edit((q) => addMarker(q, playhead.frame))}><Flag size={14} /></button>
+        <select aria-label="Add a track" value="" onChange={(e) => edit((q) => addTrack(q, e.target.value as Track['kind']))}>
+          <option value="" disabled>Add track</option><option value="overlay">Text and images</option><option value="effect">Effects</option><option value="audio">Sounds</option>
+        </select>
         <div className="spacer" />
         <button className="icon" title="Zoom out (−)" onClick={() => zoomBy(1 / 1.5)}><ZoomOut size={14} /></button>
         <input type="range" aria-label="Timeline zoom" min={0} max={1} step={0.01}
@@ -204,20 +214,24 @@ export function Timeline({ connected }: { connected: boolean }) {
             <div className="ruler"
               onPointerDown={(e) => { focusMonitor('program'); e.currentTarget.setPointerCapture(e.pointerId); seekTo(e) }}
               onPointerMove={(e) => { if (e.currentTarget.hasPointerCapture(e.pointerId)) seekTo(e) }}>
+              {sequence.loop && <b className="loop" style={{ left: sequence.loop.from * scale, width: (sequence.loop.to - sequence.loop.from) * scale }} />}
+              {sequence.markers?.map((m) => <b key={m.id} className="marker" title="Marker. Click to go there." style={{ left: m.frame * scale }}
+                onPointerDown={(e) => { e.stopPropagation(); program.player?.seek(m.frame) }} />)}
               {ticks.map((s) => <i key={s} style={{ left: s * fps * scale }}><span>{label(s)}</span></i>)}
             </div>
             {tracks.map((track) => (
-              <div key={track.id} className={`lane ${track.disabled ? 'off' : ''}`} style={{ height: LANE[track.kind] }}>
+              <div key={track.id} data-track={track.id} className={`lane ${track.disabled ? 'off' : ''} ${track.locked ? 'locked' : ''}`} style={{ height: laneHeight(track) }}>
                 {track.clips.filter((c) => clipEnd(c) * scale >= view.left - 50 && c.startFrame * scale <= view.left + view.width + 50).map((clip) => (
-                  <div key={clip.id} className={`clip ${track.kind} ${clip.role} ${selection.includes(clip.id) ? 'selected' : ''}`}
+                  <div key={clip.id} className={`clip ${track.kind} ${clip.role} ${clip.content?.type ?? ''} ${selection.includes(clip.id) ? 'selected' : ''}`}
                     role="button" aria-label={`${track.name} clip at ${formatTime(framesToUs(clip.startFrame, sequence.fps))}`}
                     style={{ left: clip.startFrame * scale, width: Math.max(2, clip.durationFrames * scale) }}
                     onPointerDown={(e) => startDrag(e, 'move', clip.id)} onPointerMove={onDrag} onPointerUp={endDrag} onPointerCancel={endDrag}>
                     {connected && assets[clip.assetId] && (
                       <ClipStrip clip={clip} sequence={sequence} asset={assets[clip.assetId]!} audio={track.kind === 'audio'}
-                        scale={scale} height={LANE[track.kind] - 6} view={view} />
+                        scale={scale} height={laneHeight(track) - 6} view={view} />
                     )}
-                    <span className="label">{((clip.durationFrames / fps)).toFixed(1)} s</span>
+                    <span className="label">{clipLabel(clip, library) ?? `${(clip.durationFrames / fps).toFixed(1)} s${clipSpeed(clip) === 0 ? ' · frozen' : clipSpeed(clip) !== 1 ? ` · ${clipSpeed(clip)}×` : ''}`}</span>
+                    {Object.values(clip.keys ?? {}).flat().map((k, i) => k.frame >= 0 && k.frame < clip.durationFrames && <b key={i} className="keymark" style={{ left: k.frame * scale }} />)}
                     <i className="edge start" onPointerDown={(e) => startDrag(e, 'start', clip.id)} />
                     <i className="edge end" onPointerDown={(e) => startDrag(e, 'end', clip.id)} />
                   </div>
@@ -233,14 +247,42 @@ export function Timeline({ connected }: { connected: boolean }) {
   )
 }
 
+function clipLabel(clip: Clip, library: LibraryItem[]): string | null {
+  const c = clip.content
+  switch (c?.type) {
+    case 'text': return c.text
+    case 'image': return library.find((i) => i.id === c.itemId)?.name ?? 'Image'
+    case 'sound': return getSound(c.soundId)?.name ?? library.find((i) => i.id === c.soundId)?.name ?? 'Sound'
+    case 'effect': return getEffect(c.effect)?.name ?? 'Effect'
+    case 'layout': return getLayout(c.layout).name
+    default: return null
+  }
+}
+
 function TrackHead({ track }: { track: Track }) {
-  const video = track.kind === 'video'
-  const Icon = video ? (track.disabled ? EyeOff : Eye) : track.disabled ? VolumeX : Volume2
-  const action = video ? (track.disabled ? 'Show' : 'Hide') : track.disabled ? 'Unmute' : 'Mute'
+  const { edit } = useStore.getState()
+  const [open, setOpen] = useState(false)
+  const sound = track.kind === 'audio'
+  const Icon = sound ? (track.disabled ? VolumeX : Volume2) : track.disabled ? EyeOff : Eye
+  const action = sound ? (track.disabled ? 'Unmute' : 'Mute') : track.disabled ? 'Show' : 'Hide'
+  const run = (change: (q: Sequence) => Sequence) => { setOpen(false); edit(change) }
   return (
-    <div className={`head ${track.disabled ? 'off' : ''}`} style={{ height: LANE[track.kind] }}>
+    <div className={`head ${track.disabled ? 'off' : ''}`} style={{ height: laneHeight(track) }} onContextMenu={(e) => { e.preventDefault(); setOpen(true) }}>
       <span>{track.name}</span>
-      <button className="icon" title={`${action} ${track.name}`} onClick={() => useStore.getState().edit((q) => toggleTrack(q, track.id))}><Icon size={14} /></button>
+      {track.locked && <button className="icon" title={`Unlock ${track.name}`} onClick={() => edit((q) => updateTrack(q, track.id, { locked: false }))}><Lock size={12} /></button>}
+      <button className="icon" title={`${action} ${track.name}`} onClick={() => edit((q) => toggleTrack(q, track.id))}><Icon size={14} /></button>
+      <button className="icon menu" title={`More for ${track.name}`} onClick={() => setOpen(!open)}><MoreVertical size={12} /></button>
+      {open && (
+        <div className="popup" onPointerLeave={() => setOpen(false)}>
+          <button onClick={() => { const name = prompt('Track name', track.name)?.trim(); if (name) run((q) => updateTrack(q, track.id, { name })); else setOpen(false) }}>Rename</button>
+          <button onClick={() => run((q) => updateTrack(q, track.id, { locked: !track.locked }))}><LockOpen size={12} /> {track.locked ? 'Unlock' : 'Lock'}</button>
+          <button onClick={() => run((q) => reorderTrack(q, track.id, !sound))}>Move up</button>
+          <button onClick={() => run((q) => reorderTrack(q, track.id, sound))}>Move down</button>
+          <button onClick={() => run((q) => updateTrack(q, track.id, { height: laneHeight(track) > 60 ? undefined : 84 }))}>{laneHeight(track) > 60 ? 'Normal height' : 'Taller'}</button>
+          <button onClick={() => run((q) => duplicateTrack(q, track.id))}>Duplicate track</button>
+          <button onClick={() => run((q) => removeTrack(q, track.id))}>Remove track</button>
+        </div>
+      )}
     </div>
   )
 }

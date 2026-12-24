@@ -1,8 +1,8 @@
-import { FolderKanban, Plus, Trash2, X } from 'lucide-react'
+import { FolderInput, FolderKanban, Plus, Save, Trash2, X } from 'lucide-react'
 import { useRef, useState } from 'react'
 import type { Project } from '@editor/core'
 import { listProjects } from '../engine/storage.ts'
-import { deleteProject, newProject, openProject, saveNow } from '../project.ts'
+import { deleteProject, newProject, openProject, openProjectFile, pickFiles, projectFile, saveAs, saveNow } from '../project.ts'
 import useStore from '../store.ts'
 
 const SAVE_LABEL = { idle: '', saving: 'Saving…', saved: 'Saved on this device', error: '' }
@@ -46,6 +46,8 @@ export function ProjectBar({ disabled, onError }: { disabled: boolean; onError: 
       <dialog ref={dialog} aria-label="Projects">
         <header>
           <b>Projects</b><div className="spacer" />
+          <button title="Save this project as one file, to keep or move to another computer. Recordings are not included." onClick={() => run(async () => saveAs(await projectFile(), `${name || 'Project'}.shortsproject`), false)}><Save size={14} /> Backup</button>
+          <button title="Open a project file" onClick={() => run(async () => { const [file] = await pickFiles('.shortsproject'); if (file) await openProjectFile(file) })}><FolderInput size={14} /> Open file</button>
           <button className="primary" onClick={() => run(newProject)}><Plus size={14} /> New project</button>
           <button className="icon" title="Close" onClick={() => dialog.current!.close()}><X size={14} /></button>
         </header>

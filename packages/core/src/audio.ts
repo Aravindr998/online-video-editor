@@ -24,3 +24,6 @@ export function speechSpans(cues: { words: { startFrame: number; endFrame: numbe
   }
   return spans
 }
+
+/** Changes whenever a clip would sound different in volume. */
+export const clipVolumeKey = (c: Clip) => [c.volume, c.fadeInFrames, c.fadeOutFrames, c.keys?.volume]

@@ -5,10 +5,13 @@ let opening: Promise<IDBDatabase> | undefined
 
 function open() {
   opening ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open('shorts-editor', 1)
+    const request = indexedDB.open('shorts-editor', 2)
     request.onupgradeneeded = () => {
-      request.result.createObjectStore('projects', { keyPath: 'id' })
-      request.result.createObjectStore('handles')
+      const have = request.result.objectStoreNames
+      if (!have.contains('projects')) request.result.createObjectStore('projects', { keyPath: 'id' })
+      if (!have.contains('handles')) request.result.createObjectStore('handles')
+      // Added images, sounds, fonts and colour tables. Small files, unlike recordings.
+      if (!have.contains('files')) request.result.createObjectStore('files')
     }
     request.onsuccess = () => {
       request.result.onversionchange = () => request.result.close()
@@ -19,11 +22,11 @@ function open() {
   return opening
 }
 
-async function transact<T>(mode: IDBTransactionMode, run: (projects: IDBObjectStore, handles: IDBObjectStore) => IDBRequest<T> | void) {
+async function transact<T>(mode: IDBTransactionMode, run: (projects: IDBObjectStore, handles: IDBObjectStore, files: IDBObjectStore) => IDBRequest<T> | void) {
   const db = await open()
   return new Promise<T>((resolve, reject) => {
-    const transaction = db.transaction(['projects', 'handles'], mode)
-    const request = run(transaction.objectStore('projects'), transaction.objectStore('handles'))
+    const transaction = db.transaction(['projects', 'handles', 'files'], mode)
+    const request = run(transaction.objectStore('projects'), transaction.objectStore('handles'), transaction.objectStore('files'))
     transaction.oncomplete = () => resolve(request?.result as T)
     transaction.onabort = () => reject(transaction.error ?? new Error('Saving was interrupted'))
   })
@@ -36,6 +39,10 @@ export const saveHandle = (assetId: string, handle: FileSystemFileHandle) =>
   transact<unknown>('readwrite', (_, handles) => { handles.put(handle, assetId) })
 export const removeHandle = (assetId: string) => transact<unknown>('readwrite', (_, handles) => { handles.delete(assetId) })
 
+/** Readable from workers too, which load images and fonts themselves. */
+export const loadItem = (id: string) => transact<Blob | undefined>('readonly', (_, __, files) => files.get(id))
+export const saveItem = (id: string, file: Blob) => transact<unknown>('readwrite', (_, __, files) => { files.put(file, id) })
+
 export async function listProjects(): Promise<Project[]> {
   const projects = await transact<Project[]>('readonly', (store) => store.getAll())
   return projects.sort((a, b) => b.updatedAt - a.updatedAt)
@@ -43,10 +50,13 @@ export async function listProjects(): Promise<Project[]> {
 
 /** Also forgets recordings no other project uses. The recordings themselves are never touched. */
 export async function removeProject(id: string) {
-  const kept = new Set((await listProjects()).filter((p) => p.id !== id).flatMap((p) => Object.keys(p.assets ?? {})))
-  await transact<unknown>('readwrite', (projects, handles) => {
+  const others = (await listProjects()).filter((p) => p.id !== id)
+  const kept = new Set(others.flatMap((p) => [...Object.keys(p.assets ?? {}), ...(p.library ?? []).map((i) => i.id)]))
+  await transact<unknown>('readwrite', (projects, handles, files) => {
     projects.delete(id)
-    const keys = handles.getAllKeys()
-    keys.onsuccess = () => { for (const key of keys.result) if (!kept.has(String(key))) handles.delete(key) }
+    for (const store of [handles, files]) {
+      const keys = store.getAllKeys()
+      keys.onsuccess = () => { for (const key of keys.result) if (!kept.has(String(key))) store.delete(key) }
+    }
   })
 }

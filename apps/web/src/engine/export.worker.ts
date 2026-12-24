@@ -1,72 +1,82 @@
 import {
-  AudioSample, AudioSampleSink, AudioSampleSource, CanvasSource, type Input,
-  Mp4OutputFormat, Output, Quality, StreamTarget, VideoSampleSink, type InputAudioTrack, type StreamTargetChunk,
+  AudioSample, AudioSampleSource, CanvasSource, Mp4OutputFormat, Output, Quality, StreamTarget, VideoSampleSink, WebMOutputFormat,
+  type Input, type StreamTargetChunk,
 } from 'mediabunny'
-import {
-  audioClips, clipEnd, evaluateFrame, framesToUs, planSources, type Asset, type Sequence, type SourceRun,
-} from '@editor/core'
+import { evaluateFrame, framesToUs, planSources, type Asset, type CaptionPlan, type Sequence, type SourceRun } from '@editor/core'
 import { Compositor } from '@editor/renderer'
 import { openInput, RunReader, type DecodedFrame } from './decode.ts'
-import { AUDIO_BITRATE, videoBitrate } from './support.ts'
+import { AUDIO_BITRATE, outputOf } from './support.ts'
+import { loadVisuals } from './visuals.ts'
 
 export type ExportCommand =
-  | { type: 'start'; file: File; destination: FileSystemFileHandle; sequence: Sequence; asset: Asset }
+  | {
+      type: 'start'; files: Record<string, File>; assets: Record<string, Asset>; destination: FileSystemFileHandle
+      sequence: Sequence; captions?: CaptionPlan; sampleRate: number | null
+    }
+  /** Part of the mix, one array per channel. Null after the last one. */
+  | { type: 'audio'; samples: Float32Array<ArrayBuffer>[] | null }
   | { type: 'cancel' }
 export type ExportEvent =
   | { type: 'progress'; frame: number; total: number }
-  | { type: 'done' } | { type: 'canceled' }
+  /** Ready for the next part of the mix. */
+  | { type: 'needAudio' }
+  | { type: 'done'; bytes: number } | { type: 'canceled' }
   | { type: 'error'; message: string }
 
 const post = (event: ExportEvent) => self.postMessage(event)
 let canceled = false
+let receive = (_: Float32Array<ArrayBuffer>[] | null) => {}
 
 self.onmessage = ({ data }: MessageEvent<ExportCommand>) => {
-  if (data.type === 'cancel') canceled = true
+  if (data.type === 'cancel') { canceled = true; receive(null) }
+  else if (data.type === 'audio') receive(data.samples)
   else void run(data)
 }
 
-async function run({ file, destination, sequence, asset }: Extract<ExportCommand, { type: 'start' }>) {
+async function run({ files, assets, destination, sequence, captions, sampleRate }: Extract<ExportCommand, { type: 'start' }>) {
   let disk: FileSystemWritableFileStream | undefined
   let output: Output | undefined
+  const inputs = new Map<string, Input>()
   try {
     const writable = disk = await destination.createWritable()
-    using input = openInput(file)
-    const audioTrack = audioClips(sequence).length ? await input.getPrimaryAudioTrack() : null
-
-    const canvas = new OffscreenCanvas(sequence.width, sequence.height)
+    for (const [id, file] of Object.entries(files)) inputs.set(id, openInput(file))
+    const settings = outputOf(sequence)
+    const canvas = new OffscreenCanvas(settings.width, settings.height)
     const compositor = new Compositor(canvas)
+    await loadVisuals(compositor, sequence, { captions })
+    let bytes = 0
     // Writes go straight to disk. We close the file ourselves, so a failed export is never committed.
     output = new Output({
-      format: new Mp4OutputFormat({ fastStart: false }),
-      target: new StreamTarget(new WritableStream<StreamTargetChunk>({ write: (chunk) => writable.write(chunk) }), { chunked: true }),
+      format: settings.extension === 'webm' ? new WebMOutputFormat() : new Mp4OutputFormat({ fastStart: false }),
+      target: new StreamTarget(new WritableStream<StreamTargetChunk>({
+        write: (chunk) => { bytes = Math.max(bytes, chunk.position + chunk.data.byteLength); return writable.write(chunk) },
+      }), { chunked: true }),
     })
     const video = new CanvasSource(canvas, {
-      codec: 'avc', quality: new Quality({ bitrate: videoBitrate(sequence.fps) }), keyFrameInterval: 2, latencyMode: 'quality',
+      codec: settings.video, quality: new Quality({ bitrate: settings.bitrate }), keyFrameInterval: 2, latencyMode: 'quality',
     })
-    output.addVideoTrack(video, { frameRate: sequence.fps.num / sequence.fps.den })
-    const audio = audioTrack && new AudioSampleSource({
-      codec: 'aac', quality: new Quality({ bitrate: AUDIO_BITRATE }),
-      transform: { numberOfChannels: Math.min(2, await audioTrack.getNumberOfChannels()) },
-    })
+    output.addVideoTrack(video, { frameRate: settings.rate })
+    const audio = sampleRate ? new AudioSampleSource({ codec: settings.audio, quality: new Quality({ bitrate: AUDIO_BITRATE }) }) : null
     if (audio) output.addAudioTrack(audio)
     await output.start()
 
     await Promise.all([
-      renderVideo(input, video, compositor, sequence, asset),
-      audio && renderAudio(audioTrack!, audio, sequence),
+      renderVideo(inputs, video, compositor, sequence, assets, captions, settings.step, settings.scale),
+      audio && encodeAudio(audio, sampleRate!),
     ])
     await output.finalize()
     await writable.close()
-    post({ type: 'done' })
+    post({ type: 'done', bytes })
   } catch (error) {
     const wasCanceled = canceled
     canceled = true // Stops the other track's loop.
+    receive(null)
     await output?.cancel().catch(() => {})
     await disk?.abort().catch(() => {})
     post(wasCanceled && error instanceof Canceled
       ? { type: 'canceled' }
       : { type: 'error', message: error instanceof Error ? error.message : String(error) })
-  }
+  } finally { inputs.forEach((i) => i.dispose()) }
 }
 
 class Canceled extends Error {}
@@ -74,18 +84,24 @@ class Canceled extends Error {}
 /** Start decoding the next cut this many frames early, while the current one is still being encoded. */
 const LOOKAHEAD = 60
 
-async function renderVideo(input: Input, target: CanvasSource, compositor: Compositor, sequence: Sequence, asset: Asset) {
+async function renderVideo(
+  inputs: Map<string, Input>, target: CanvasSource, compositor: Compositor, sequence: Sequence, assets: Record<string, Asset>,
+  captions: CaptionPlan | undefined, step: number, scale: number,
+) {
   const { fps, durationFrames: total } = sequence
-  const assets = { [asset.id]: asset }
-  const plan = planSources(sequence)
-  const sink = new VideoSampleSink((await input.getPrimaryVideoTrack())!)
+  const plan = { ...planSources(sequence), ...(captions && { captions }) }
+  const sinks = new Map<string, VideoSampleSink>()
+  for (const { assetId } of plan.runs) {
+    if (!sinks.has(assetId)) sinks.set(assetId, new VideoSampleSink((await inputs.get(assetId)!.getPrimaryVideoTrack())!))
+  }
   const readers = new Map<SourceRun, { reader: RunReader; next: Promise<DecodedFrame | null> }>()
   try {
-    for (let frame = 0; frame < total; frame++) {
+    for (let frame = 0; frame < total; frame += step) {
       if (canceled) throw new Canceled()
       for (const run of plan.runs) {
         if (run.startFrame <= frame + LOOKAHEAD && run.endFrame > frame && !readers.has(run)) {
-          const reader = new RunReader(sink, run, sequence, run.startFrame)
+          // With half the frames, start on one that will be shown.
+          const reader = new RunReader(sinks.get(run.assetId)!, run, sequence, Math.ceil(run.startFrame / step) * step, step)
           readers.set(run, { reader, next: advance(reader) })
         }
         const open = readers.get(run)
@@ -106,11 +122,11 @@ async function renderVideo(input: Input, target: CanvasSource, compositor: Compo
           open.next = advance(open.reader)
         }
       }
-      compositor.render(evaluateFrame(sequence, assets, frame, plan))
+      compositor.render(evaluateFrame(sequence, assets, frame, plan), scale)
       const start = framesToUs(frame, fps) / 1e6
       // Resolves when the encoder has room, which also paces decoding.
-      await target.add(start, framesToUs(frame + 1, fps) / 1e6 - start)
-      if ((frame + 1) % 10 === 0 || frame + 1 === total) post({ type: 'progress', frame: frame + 1, total })
+      await target.add(start, framesToUs(Math.min(total, frame + step), fps) / 1e6 - start)
+      if ((frame / step + 1) % 10 === 0 || frame + step >= total) post({ type: 'progress', frame: Math.min(total, frame + step), total })
     }
   } finally {
     for (const { reader, next } of readers.values()) {
@@ -127,48 +143,25 @@ async function renderVideo(input: Input, target: CanvasSource, compositor: Compo
   }
 }
 
-/** Lays the audio clips end to end on the timeline, with silence in the gaps, so sound can't drift from the picture. */
-async function renderAudio(track: InputAudioTrack, target: AudioSampleSource, sequence: Sequence) {
-  const sampleRate = await track.getSampleRate()
-  const numberOfChannels = await track.getNumberOfChannels()
-  const samplesAt = (frame: number) => Math.round((framesToUs(frame, sequence.fps) / 1e6) * sampleRate)
-  const total = samplesAt(sequence.durationFrames)
-  const tolerance = sampleRate * 0.02 // Container timestamps are often rounded to a millisecond.
-  const sink = new AudioSampleSink(track)
+/** Asks for the mix part by part, so only a little of it is in memory at once. */
+async function encodeAudio(target: AudioSampleSource, sampleRate: number) {
   let written = 0
-
-  const add = async (sample: AudioSample) => {
-    sample.setTimestamp(written / sampleRate)
-    written += sample.numberOfFrames
-    await target.add(sample)
-    sample.close()
-  }
-  const silence = async (until: number) => {
-    while (written < until) {
+  while (true) {
+    const samples = await new Promise<Float32Array<ArrayBuffer>[] | null>((resolve) => { receive = resolve; if (canceled) resolve(null); else post({ type: 'needAudio' }) })
+    if (canceled) throw new Canceled()
+    if (!samples) break
+    const frames = samples[0]!.length
+    // Short pieces, so the encoder's queue stays small.
+    for (let at = 0; at < frames; at += sampleRate) {
       if (canceled) throw new Canceled()
-      const frames = Math.min(sampleRate, until - written)
-      await add(new AudioSample({
-        data: new Float32Array(frames * numberOfChannels), format: 'f32', numberOfChannels, sampleRate, timestamp: 0,
-      }))
-    }
-  }
-
-  for (const clip of audioClips(sequence)) {
-    const start = samplesAt(clip.startFrame)
-    const end = samplesAt(clipEnd(clip))
-    const from = clip.sourceInUs / 1e6
-    await silence(start)
-    let first = true
-    for await (const sample of sink.samples(from, from + (end - start) / sampleRate)) {
-      if (canceled) { sample.close(); throw new Canceled() }
-      const position = start + Math.round((sample.timestamp - from) * sampleRate)
-      if (position > written + tolerance) await silence(Math.min(position, end))
-      const skip = first || position < written - tolerance ? Math.max(0, written - position) : 0
-      const until = Math.min(sample.numberOfFrames, skip + end - written)
-      if (until > skip) { await add(sample.trim(skip, until)); first = false }
+      const count = Math.min(sampleRate, frames - at)
+      const data = new Float32Array(count * samples.length)
+      samples.forEach((channel, c) => data.set(channel.subarray(at, at + count), c * count))
+      const sample = new AudioSample({ data, format: 'f32-planar', numberOfChannels: samples.length, sampleRate, timestamp: written / sampleRate })
+      written += count
+      await target.add(sample)
       sample.close()
     }
   }
-  await silence(total)
   target.close()
 }

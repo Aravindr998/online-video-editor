@@ -1,6 +1,7 @@
 import { AudioBufferSink, type Input, type InputAudioTrack } from 'mediabunny'
-import { audioClips, clipEnd, framesToUs, type Sequence } from '@editor/core'
+import { clipEnd, clipSpeed, framesToUs, heardTracks, type Clip, type Sequence } from '@editor/core'
 import { openInput } from './decode.ts'
+import { isHeard, loadSound, Mix, playPiece, type Speech } from './mix.ts'
 
 const AHEAD_SECONDS = 1
 
@@ -10,15 +11,20 @@ export class AudioPlayer {
   #context: AudioContext | null = null
   #nodes = new Set<AudioBufferSourceNode>()
   #session = 0
+  #mix: Mix | null = null
+
+  get mix() { return this.#mix }
 
   /** Starts playing at a frame once `whenReady` resolves. Returns the context and the exact start time on its clock. */
-  async start(sequence: Sequence, files: Record<string, File>, frame: number, whenReady: Promise<unknown>) {
+  async start(sequence: Sequence, files: Record<string, File>, speech: Speech, frame: number, whenReady: Promise<unknown>) {
     const session = ++this.#session
     const seconds = (n: number) => framesToUs(n, sequence.fps) / 1e6
-    const clips = audioClips(sequence).filter((c) => clipEnd(c) > frame)
-    const track = clips[0] ? await this.#track(clips[0].assetId, files) : null
+    const lanes = heardTracks(sequence)
+      .map((track) => ({ track, clips: track.clips.filter((c) => isHeard(c) && clipEnd(c) > frame) })).filter((l) => l.clips.length)
+    const first = lanes.flatMap((l) => l.clips).find((c) => c.assetId)
+    const source = first ? await this.#track(first.assetId, files) : null
     // Matching the recording's rate avoids resampling each buffer separately, which can click.
-    const sampleRate = track ? await track.getSampleRate() : 48_000
+    const sampleRate = source ? await source.getSampleRate() : 48_000
     if (this.#context?.sampleRate !== sampleRate) {
       void this.#context?.close()
       this.#context = new AudioContext({ sampleRate })
@@ -29,45 +35,58 @@ export class AudioPlayer {
 
     let begin = (_: number) => {}
     const startAt = new Promise<number>((resolve) => { begin = resolve })
-    let buffered = () => {}
-    const firstBuffer = new Promise<void>((resolve) => { buffered = resolve })
+    let mix: Mix | undefined
 
-    const pump = async () => {
+    /** Plays the clips of one track in order. Calls `buffered` once its first sound is ready, or isn't needed yet. */
+    const pump = async (trackId: string, clips: Clip[], buffered: () => void) => {
       for (const clip of clips) {
-        const source = await this.#track(clip.assetId, files)
-        if (!source) continue
         const skipped = Math.max(0, frame - clip.startFrame)
-        const from = clip.sourceInUs / 1e6 + seconds(skipped)
-        const until = clip.sourceInUs / 1e6 + seconds(clip.durationFrames)
         const offset = seconds(clip.startFrame + skipped) - seconds(frame)
         // Don't open a later clip long before it is needed.
         if (offset > AHEAD_SECONDS) buffered()
         await this.#until(offset, await (offset > AHEAD_SECONDS ? startAt : 0), context, session)
-        for await (const { buffer, timestamp } of new AudioBufferSink(source).buffers(from, until)) {
+        const play = (buffer: AudioBuffer, zero: number, at: number, from: number, length: number) => {
+          const speed = clip.content ? 1 : clipSpeed(clip)
+          const when = zero + offset + at / speed
+          const late = Math.max(0, context.currentTime - when) * speed
+          if (length <= late || session !== this.#session) return
+          const node = playPiece(context, buffer, mix!.input(trackId), clip, sequence, when + late / speed, from + late, length - late, seconds(skipped) + (at + late) / speed)
+          node.onended = () => this.#nodes.delete(node)
+          this.#nodes.add(node)
+        }
+        if (clip.content?.type === 'sound') {
+          const buffer = await loadSound(clip.content.soundId)
+          buffered()
+          const from = clip.sourceInUs / 1e6 + seconds(skipped)
+          play(buffer, await startAt, 0, from, Math.min(seconds(clip.durationFrames - skipped), buffer.duration - from))
+          continue
+        }
+        const track = await this.#track(clip.assetId, files)
+        if (!track) continue
+        const speed = clipSpeed(clip)
+        const from = clip.sourceInUs / 1e6 + seconds(skipped) * speed
+        const until = clip.sourceInUs / 1e6 + seconds(clip.durationFrames) * speed
+        for await (const { buffer, timestamp } of new AudioBufferSink(track).buffers(from, until)) {
           if (session !== this.#session) return
           buffered()
           const zero = await startAt
           const lead = Math.max(0, from - timestamp)
-          const length = Math.min(buffer.duration, until - timestamp) - lead
-          const when = zero + offset + timestamp + lead - from
-          const late = Math.max(0, context.currentTime - when)
-          if (length > late && session === this.#session) {
-            const node = new AudioBufferSourceNode(context, { buffer })
-            node.connect(context.destination)
-            node.onended = () => this.#nodes.delete(node)
-            this.#nodes.add(node)
-            node.start(when + late, lead + late, length - late)
-          }
-          await this.#until(when - zero, zero, context, session)
+          play(buffer, zero, timestamp + lead - from, lead, Math.min(buffer.duration, until - timestamp) - lead)
+          await this.#until(offset + (timestamp + lead - from) / speed, zero, context, session)
         }
       }
     }
-    pump().catch((error) => console.error(error)).finally(buffered)
-    await firstBuffer
+    await Promise.all(lanes.map(({ track, clips }) => new Promise<void>((buffered) => {
+      pump(track.id, clips, buffered).catch((error) => console.error(error)).finally(buffered)
+    })))
     if (session !== this.#session) return null
-    const zero = context.currentTime + 0.05
+    let zero = 0
+    const made = await Mix.create(context, sequence, speech, (s) => zero + s - seconds(frame), () => { zero = context.currentTime + 0.05 })
+    if (session !== this.#session) { made.disconnect(); return null }
+    this.#mix?.disconnect()
+    mix = this.#mix = made
     begin(zero)
-    return { context, zero }
+    return { context, zero: zero + made.latency }
   }
 
   stop() {

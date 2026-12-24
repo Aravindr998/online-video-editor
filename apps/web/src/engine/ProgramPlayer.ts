@@ -1,12 +1,15 @@
-import { audioClips, planSources, type Asset, type Sequence } from '@editor/core'
+import { planSources, speechSpans, type Asset, type CaptionPlan, type Sequence } from '@editor/core'
 import { AudioPlayer } from './AudioPlayer.ts'
+import { soundTiming, type Speech } from './mix.ts'
 import type { PreviewEvent, PreviewMessage } from './preview.worker.ts'
 
 /** Everything that decides which footage and sound play when. Equal means only the look has changed. */
 const timing = (sequence: Sequence) => JSON.stringify([
   sequence.id, sequence.durationFrames, planSources(sequence).runs.map((r) => r.id),
-  audioClips(sequence).map((c) => [c.assetId, c.startFrame, c.durationFrames, c.sourceInUs]),
+  soundTiming(sequence), sequence.master?.limiter,
 ])
+
+const samples = new Float32Array(2048)
 
 /**
  * Plays a cut sequence. The worker decodes and draws; this side plays the audio and owns the clock.
@@ -25,6 +28,7 @@ export class ProgramPlayer {
   #audio = new AudioPlayer()
   #sequence: Sequence | null = null
   #files: Record<string, File> = {}
+  #speech: Speech = []
   #frame = 0
   #playing = false
   #session = 0
@@ -53,15 +57,28 @@ export class ProgramPlayer {
   get frame() { return this.#frame }
   get playing() { return this.#playing }
 
-  setSequence(sequence: Sequence, asset: Asset, file: File) {
+  /** Peak level of a track, or of the whole mix, 0–1 and above when clipping. */
+  level(trackId?: string): number {
+    const meter = this.#playing ? (trackId ? this.#audio.mix?.meter(trackId) : this.#audio.mix?.masterMeter) : undefined
+    if (!meter) return 0
+    meter.getFloatTimeDomainData(samples)
+    return samples.reduce((peak, v) => Math.max(peak, Math.abs(v)), 0)
+  }
+
+  /** Lower quality for slow computers, or the plain footage for comparison. */
+  setView(scale: number, plain: boolean) { this.#post({ type: 'view', scale, plain }) }
+
+  setSequence(sequence: Sequence, assets: Record<string, Asset>, files: Record<string, File>, captions?: CaptionPlan) {
     const isNew = sequence.id !== this.#sequence?.id
     const wasPlaying = this.#playing && !isNew
     const keepPlaying = wasPlaying && timing(sequence) === timing(this.#sequence!)
     if (this.#playing && !keepPlaying) this.pause()
     this.#sequence = sequence
-    this.#files = { [asset.id]: file }
-    this.#post({ type: 'sequence', sequence, assets: { [asset.id]: asset }, files: this.#files })
-    if (keepPlaying) return // Moving or zooming the picture shouldn't interrupt it.
+    this.#files = files
+    this.#speech = captions ? speechSpans(captions.cues, sequence) : []
+    this.#post({ type: 'sequence', sequence, assets, files, captions })
+    this.#audio.mix?.update(sequence)
+    if (keepPlaying) return // Changing only the look shouldn't interrupt it.
     this.seek(isNew ? 0 : this.#frame)
     if (wasPlaying) void this.play()
   }
@@ -102,7 +119,7 @@ export class ProgramPlayer {
     const ready = new Promise<void>((resolve) => { this.#ready = resolve })
     this.#post({ type: 'prepare', frame: from, session })
     try {
-      const started = await this.#audio.start(sequence, this.#files, from, ready)
+      const started = await this.#audio.start(sequence, this.#files, this.#speech, from, ready)
       if (!started || session !== this.#session) return
       const { context, zero } = started
       const heardAt = () => performance.timeOrigin + performance.now() + (zero - context.currentTime + (context.outputLatency || 0)) * 1000
@@ -163,9 +180,10 @@ export class ProgramPlayer {
   }
 
   #advance() {
-    const { fps, durationFrames } = this.#sequence!
+    const { fps, durationFrames, loop } = this.#sequence!
     const elapsed = (performance.timeOrigin + performance.now() - this.#startedAt) / 1000
     const frame = this.#startFrame + Math.max(0, Math.floor((elapsed * fps.num) / fps.den))
+    if (loop && frame >= loop.to && this.#startFrame < loop.to) return this.seek(loop.from)
     this.#frame = Math.min(frame, durationFrames - 1)
     this.onFrame(this.#frame)
     if (frame >= durationFrames) this.pause()

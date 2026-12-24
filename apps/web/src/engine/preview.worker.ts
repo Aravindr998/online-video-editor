@@ -1,13 +1,16 @@
 import { VideoSampleSink, type Input, type VideoSample } from 'mediabunny'
 import {
-  evaluateFrame, planSources, runSeconds, type Asset, type Sequence, type SourcePlan, type SourceRun,
+  evaluateFrame, planSources, runSeconds, type Asset, type CaptionPlan, type Sequence, type SourcePlan, type SourceRun,
 } from '@editor/core'
 import { Compositor } from '@editor/renderer'
 import { openInput, RunReader, type DecodedFrame } from './decode.ts'
+import { loadVisuals } from './visuals.ts'
 
 export type PreviewMessage =
   | { type: 'init'; canvas: OffscreenCanvas }
-  | { type: 'sequence'; sequence: Sequence; assets: Record<string, Asset>; files: Record<string, File> }
+  | { type: 'sequence'; sequence: Sequence; assets: Record<string, Asset>; files: Record<string, File>; captions: CaptionPlan | undefined }
+  /** Draw with fewer pixels, and optionally without effects, text and colour. */
+  | { type: 'view'; scale: number; plain: boolean }
   | { type: 'clear' }
   /** Show one frame, paused. */
   | { type: 'show'; frame: number; request: number }
@@ -34,6 +37,10 @@ let sequence: Sequence | undefined
 let plan: SourcePlan = { runs: [], runOfClip: new Map() }
 let assets: Record<string, Asset> = {}
 let watching = false
+let scale = 1
+let plain = false
+/** The frame on screen, to draw again when a font or image arrives. */
+let shown = 0
 const sinks = new Map<string, { input: Input; sink: Promise<VideoSampleSink> }>()
 /** Which timeline frame each run's texture holds. */
 const loaded = new Map<string, number>()
@@ -63,7 +70,16 @@ function upload(run: SourceRun, frame: number, sample: VideoSample) {
   else image.close()
 }
 
-const draw = (frame: number) => compositor.render(evaluateFrame(sequence!, assets, frame, plan))
+function draw(frame: number) {
+  shown = frame
+  const scene = evaluateFrame(plain ? withoutLook(sequence!) : sequence!, assets, frame, plain ? { ...plan, captions: undefined } : plan)
+  compositor.render(scene, scale)
+}
+
+/** The footage in its layout and nothing else, for comparing before and after. */
+const withoutLook = (q: Sequence): Sequence => ({
+  ...q, tracks: q.tracks.filter((t) => t.kind === 'video').map((t) => ({ ...t, clips: t.clips.map(({ color: _, lutId: __, key: ___, cover: ____, keys: _____, ...c }) => c) })),
+})
 
 // --- Paused: show the newest requested frame, skipping requests that were overtaken.
 
@@ -200,17 +216,26 @@ self.onmessage = async ({ data }: MessageEvent<PreviewMessage>) => {
         sequence = data.sequence
         assets = data.assets
         for (const [id, file] of Object.entries(data.files)) void sinkFor(id, file)
-        plan = planSources(sequence)
+        plan = { ...planSources(sequence), ...(data.captions && { captions: data.captions }) }
+        // Everything already loaded is drawn at once; the rest appears when it is ready.
+        void loadVisuals(compositor, sequence, plan).then((added) => {
+          if (added && sequence === data.sequence && !playing && loaded.size) draw(shown)
+        }).catch(fail)
         const ids = new Set(plan.runs.map((r) => r.id))
         compositor.keepSources(ids)
         for (const id of loaded.keys()) if (!ids.has(id)) loaded.delete(id)
         break
       }
+      case 'view':
+        scale = data.scale
+        plain = data.plain
+        if (sequence && !playing && loaded.size) draw(shown)
+        break
       case 'clear':
         stop()
         compositor.keepSources(new Set())
         loaded.clear()
-        if (sequence) compositor.render({ width: sequence.width, height: sequence.height, layers: [] })
+        if (sequence) compositor.render({ width: sequence.width, height: sequence.height, layers: [], passes: [], overlays: [] })
         sequence = undefined
         plan = { runs: [], runOfClip: new Map() }
         sinks.forEach(({ input }) => input.dispose())

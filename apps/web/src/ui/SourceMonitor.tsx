@@ -1,9 +1,9 @@
-import { Flag } from 'lucide-react'
+import { Flag, Layers2 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { formatTime, framesToUs, parseTime, usToFrames } from '@editor/core'
+import { addFootage, formatTime, framesToUs, parseTime, usToFrames } from '@editor/core'
 import { fileUrl } from '../engine/media.ts'
 import useStore from '../store.ts'
-import { focusMonitor, TransportButtons, transports } from './transport.tsx'
+import { focusMonitor, playhead, TransportButtons, transports } from './transport.tsx'
 
 export function SourceMonitor({ onReconnect }: { onReconnect: (assetId: string) => void }) {
   const asset = useStore((s) => (s.activeAssetId ? s.assets[s.activeAssetId]! : null))
@@ -11,6 +11,8 @@ export function SourceMonitor({ onReconnect }: { onReconnect: (assetId: string) 
   const markInUs = useStore((s) => s.markInUs)
   const markOutUs = useStore((s) => s.markOutUs)
   const focused = useStore((s) => s.focused === 'source')
+  const hasShort = useStore((s) => !!s.activeSequenceId)
+  const [rate, setRate] = useState(1)
   const allHighlights = useStore((s) => s.highlights)
   const { setMark, addHighlight } = useStore.getState()
   const video = useRef<HTMLVideoElement>(null)
@@ -51,6 +53,12 @@ export function SourceMonitor({ onReconnect }: { onReconnect: (assetId: string) 
         el.play().catch(() => {})
       },
       pause: () => el.pause(),
+      goTo: seek,
+      skip: (direction) => {
+        if (direction < 0) return seek(shownUs.current - 5e6)
+        if (el.paused) { el.playbackRate = 1; transports.program?.pause(); el.play().catch(() => {}) }
+        else el.playbackRate = el.playbackRate >= 8 ? 1 : el.playbackRate * 2
+      },
       step: (frames) => {
         el.pause()
         seek(framesToUs(usToFrames(shownUs.current, asset.fps) + frames + 0.5, asset.fps))
@@ -85,14 +93,16 @@ export function SourceMonitor({ onReconnect }: { onReconnect: (assetId: string) 
       <header>Source <span className="dim">{asset.name}</span></header>
       <div className="stage">
         <video ref={video} src={fileUrl(asset.id)} preload="auto" playsInline
-          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onError={() => setFailed(true)} />
+          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onError={() => setFailed(true)}
+          onRateChange={(e) => setRate(e.currentTarget.playbackRate)} />
+        {rate !== 1 && playing && <span className="badge">{rate}×</span>}
         {failed && <p className="notice">This browser can't play this recording. Try an MP4 with H.264, VP9 or AV1 video.</p>}
       </div>
       <div className="scrub">
         <input ref={slider} type="range" aria-label="Source position" min={0} max={asset.durationUs} step={1} defaultValue={0}
           onChange={(e) => seek(Number(e.target.value))} />
         <div className="ranges">
-          {highlights.map((h) => <i key={h.id} className="saved" style={range(h.inUs, h.outUs)} />)}
+          {highlights.map((h) => <i key={h.id} className="saved" style={{ ...range(h.inUs, h.outUs), background: h.color }} />)}
           {markInUs !== null && <i className="mark" style={range(markInUs, markOutUs ?? markInUs)} />}
           {markInUs === null && markOutUs !== null && <i className="mark" style={range(markOutUs, markOutUs)} />}
         </div>
@@ -113,6 +123,10 @@ export function SourceMonitor({ onReconnect }: { onReconnect: (assetId: string) 
           <button className="primary" title="Save the marked range" disabled={markInUs === null || markOutUs === null} onClick={addHighlight}>
             <Flag size={14} /> Add highlight
           </button>
+          {hasShort && (
+            <button className="icon" title="Lay the marked range over the open Short, at its playhead" disabled={markInUs === null || markOutUs === null}
+              onClick={() => useStore.getState().edit((q) => addFootage(q, playhead.frame, asset, markInUs!, markOutUs!))}><Layers2 size={14} /></button>
+          )}
         </div>
       </footer>
     </section>

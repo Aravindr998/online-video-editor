@@ -2,7 +2,7 @@ import { ChevronLeft, ChevronRight, Pause, Play } from 'lucide-react'
 import useStore, { type MonitorName } from '../store.ts'
 
 /** What each monitor lets buttons and the keyboard do. Lives outside React: it changes nothing on screen. */
-export interface Transport { toggle(): void; pause(): void; step(frames: number): void }
+export interface Transport { toggle(): void; pause(): void; step(frames: number): void; /** J and L: -1 goes back a little, 1 plays or goes faster. */ skip(direction: number): void; goTo?(us: number): void }
 export const transports: Partial<Record<MonitorName, Transport>> = {}
 
 /** Playhead of the open Short. Outside React, because it changes on every frame. */

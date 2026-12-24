@@ -1,7 +1,8 @@
 import { create } from 'zustand'
 import {
-  allClips, applyShortsLayout, createSequence, DEFAULT_FACECAM_CROP, sequenceAssetId, setFacecamCrop,
-  type Asset, type Highlight, type Rect, type Sequence,
+  allClips, applyLayout, applyShortsLayout, applyTemplate, CAPTION_PRESETS, captionCues, createSequence, DEFAULT_FACECAM_CROP, duplicateSequence, hasShortsLayout,
+  sequenceAssetId, setFacecamCrop,
+  type Asset, type CaptionPlan, type Clipboard, type Highlight, type Layout, type LibraryItem, type Rect, type Sequence, type Template, type Transcripts, type Word,
 } from '@editor/core'
 
 export type MonitorName = 'source' | 'program'
@@ -13,7 +14,34 @@ export const DEFAULT_PROJECT_NAME = 'Untitled project'
 interface History { past: Sequence[]; future: Sequence[]; lastKey: string | null; lastAt: number }
 const MAX_UNDO = 200
 
+export type SidebarTab = 'project' | 'layout' | 'effects' | 'text' | 'audio'
+/** How the program monitor looks. Never affects the exported file. */
+export interface View { scale: number; plain: boolean; safeAreas: boolean; single: boolean; reactions: boolean }
+
+const TEMPLATES = 'templates'
+interface SavedTemplates { list: Template[]; defaultId: string | null }
+function readTemplates(): SavedTemplates {
+  try { return JSON.parse(localStorage.getItem(TEMPLATES) ?? '') as SavedTemplates } catch { return { list: [], defaultId: null } }
+}
+
 interface EditorState {
+  /** Kept in this browser for every project. */
+  templates: SavedTemplates
+  setTemplates(templates: SavedTemplates): void
+  /** Words spoken in each recording. */
+  transcripts: Transcripts
+  setWords(assetId: string, words: Word[]): void
+  library: LibraryItem[]
+  tab: SidebarTab
+  view: View
+  clipboard: Clipboard | null
+  createShorts(highlightIds: string[], template?: Template | null): void
+  duplicateShort(id: string): void
+  removeShort(id: string): void
+  updateHighlight(id: string, change: Partial<Highlight>): void
+  addHighlights(highlights: Omit<Highlight, 'id'>[]): void
+  chooseLayout(layout: Layout): void
+  useTemplate(template: Template): void
   /** Undo steps per Short. Not saved. */
   history: Record<string, History>
   /** Selected clip IDs in the open Short. */
@@ -80,6 +108,68 @@ const useStore = create<EditorState>()((set, get) => {
     history: {}, selection: [], ripple: true,
     assets: {}, activeAssetId: null, highlights: [], sequences: [], activeSequenceId: null,
     facecamCrops: {}, markInUs: null, markOutUs: null, focused: 'source', croppingSequenceId: null,
+    templates: readTemplates(), transcripts: {}, library: [], tab: 'project', clipboard: null,
+    view: { scale: 1, plain: false, safeAreas: false, single: false, reactions: false },
+
+    setTemplates: (templates) => {
+      localStorage.setItem(TEMPLATES, JSON.stringify(templates))
+      set({ templates })
+    },
+    setWords: (assetId, words) => set((s) => ({ transcripts: { ...s.transcripts, [assetId]: words } })),
+    updateHighlight: (id, change) => set((s) => ({ highlights: s.highlights.map((h) => (h.id === id ? { ...h, ...change } : h)) })),
+    addHighlights: (added) => set((s) => ({
+      highlights: [...s.highlights, ...added.map((h) => ({ ...h, id: crypto.randomUUID() }))].sort((a, b) => a.inUs - b.inUs),
+    })),
+    createShorts: (ids, chosen) => {
+      const { highlights, assets, facecamCrops, templates } = get()
+      const template = chosen === undefined ? templates.list.find((t) => t.id === templates.defaultId) : chosen
+      let needsCrop = false
+      const made = ids.flatMap((id) => {
+        const highlight = highlights.find((h) => h.id === id)
+        const asset = highlight && assets[highlight.assetId]
+        if (!asset) return []
+        const plain = { ...createSequence(highlight, asset), highlightId: id, status: 'draft' as const }
+        const known = facecamCrops[asset.id]
+        if (template) {
+          needsCrop = !known && !template.facecamCrop
+          return [applyTemplate(plain, template, known)]
+        }
+        // With the webcam already marked on this recording, there is nothing left to ask.
+        return [known ? applyShortsLayout(plain, known) : plain]
+      })
+      const last = made.at(-1)
+      if (!last) return
+      set((s) => ({
+        sequences: [...s.sequences, ...made], activeSequenceId: last.id, focused: 'program', selection: [],
+        croppingSequenceId: needsCrop ? last.id : null,
+      }))
+    },
+    duplicateShort: (id) => set((s) => {
+      const from = s.sequences.find((q) => q.id === id)
+      if (!from) return s
+      const copy = duplicateSequence(from)
+      return { sequences: s.sequences.flatMap((q) => (q === from ? [q, copy] : [q])), activeSequenceId: copy.id, croppingSequenceId: null, selection: [] }
+    }),
+    removeShort: (id) => set((s) => {
+      const { [id]: _, ...history } = s.history
+      return {
+        sequences: s.sequences.filter((q) => q.id !== id), history,
+        ...(s.activeSequenceId === id && { activeSequenceId: null, croppingSequenceId: null, selection: [] }),
+      }
+    }),
+    chooseLayout: (layout) => {
+      const sequence = active()
+      if (!sequence) return
+      if (!hasShortsLayout(sequence)) get().applyLayout()
+      get().edit((q) => applyLayout(q, layout), 'layout')
+    },
+    useTemplate: (template) => {
+      const s = get()
+      const assetId = active() && sequenceAssetId(active()!)
+      if (!assetId) return
+      s.edit((q) => applyTemplate(q, template, s.facecamCrops[assetId]))
+      if (!s.facecamCrops[assetId] && !template.facecamCrop) set({ croppingSequenceId: s.activeSequenceId })
+    },
 
     addAsset: (asset) => set((s) => ({
       assets: { ...s.assets, [asset.id]: asset }, activeAssetId: asset.id,
@@ -103,17 +193,7 @@ const useStore = create<EditorState>()((set, get) => {
     }),
     renameHighlight: (id, name) => set((s) => ({ highlights: s.highlights.map((h) => (h.id === id ? { ...h, name } : h)) })),
     removeHighlight: (id) => set((s) => ({ highlights: s.highlights.filter((h) => h.id !== id) })),
-    createShort: (highlightId) => {
-      const { highlights, assets } = get()
-      const highlight = highlights.find((h) => h.id === highlightId)
-      const asset = highlight && assets[highlight.assetId]
-      if (!asset) return
-      const sequence = createSequence(highlight, asset)
-      set((s) => ({
-        sequences: [...s.sequences, sequence], activeSequenceId: sequence.id, focused: 'program',
-        croppingSequenceId: null, selection: [],
-      }))
-    },
+    createShort: (highlightId) => get().createShorts([highlightId]),
     applyLayout: () => {
       const s = get()
       const sequence = s.sequences.find((q) => q.id === s.activeSequenceId)
@@ -153,3 +233,23 @@ const useStore = create<EditorState>()((set, get) => {
 
 export default useStore
 export const useActiveSequence = () => useStore((s) => s.sequences.find((q) => q.id === s.activeSequenceId) ?? null)
+
+/** Captions of a Short, worked out once per change. */
+const plans = new WeakMap<Sequence, { words: Transcripts; plan: CaptionPlan | undefined }>()
+export function captionsOf(sequence: Sequence, transcripts: Transcripts): CaptionPlan | undefined {
+  const known = plans.get(sequence)
+  if (known?.words === transcripts) return known.plan
+  // Without caption settings the words are still needed to know when someone speaks.
+  const speech = sequence.tracks.some((t) => t.duck?.trigger === 'speech')
+  const settings = sequence.captions
+  const plan = settings || speech
+    ? { settings: settings ?? { ...CAPTION_PRESETS[0]!.settings, hidden: true }, cues: captionCues(sequence, transcripts, settings?.maxWords ?? 4) }
+    : undefined
+  plans.set(sequence, { words: transcripts, plan })
+  return plan
+}
+export const useClip = () => {
+  const sequence = useActiveSequence()
+  const id = useStore((s) => s.selection[0])
+  return (id && sequence && allClips(sequence).find((c) => c.id === id)) || null
+}
