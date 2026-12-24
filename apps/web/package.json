@@ -1,0 +1,1 @@
+{"name":"@editor/web","version":"0.0.0","private":true,"type":"module","dependencies":{"lucide-react":"^1.96.0","mediabunny":"^1.66.8","react":"^19.3.1","react-dom":"^19.3.1","zustand":"^5.1.1"}}
