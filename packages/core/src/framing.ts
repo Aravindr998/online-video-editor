@@ -75,7 +75,7 @@ export function zoomFraming(clip: Clip, asset: Asset, sequence: Sequence, zoom: 
 /** The gameplay clip on screen at a frame, if its track is visible. */
 export const gameplayAt = (sequence: Sequence, frame: number): Clip | null =>
   sequence.tracks.filter((t) => t.kind === 'video' && !t.disabled).flatMap((t) => t.clips)
-    .find((c) => c.role !== 'facecam' && c.startFrame <= frame && frame < c.startFrame + c.durationFrames) ?? null
+    .find((c) => c.role !== 'facecam' && c.role !== 'broll' && c.startFrame <= frame && frame < c.startFrame + c.durationFrames) ?? null
 
 /** Frames one gameplay clip, or all of them. Null goes back to centred. */
 export function setFraming(sequence: Sequence, framing: Framing | null, clipId?: string): Sequence {
@@ -84,7 +84,7 @@ export function setFraming(sequence: Sequence, framing: Framing | null, clipId?:
     tracks: sequence.tracks.map((t) => (t.kind !== 'video' ? t : {
       ...t,
       clips: t.clips.map((c) => {
-        if (c.role === 'facecam' || (clipId && c.id !== clipId)) return c
+        if (c.role === 'facecam' || c.role === 'broll' || (clipId && c.id !== clipId)) return c
         const { framing: _, ...rest } = c
         return framing ? { ...rest, framing } : rest
       }),

@@ -1,7 +1,8 @@
-import type { Asset, Highlight, Rect, Sequence } from './model.ts'
+import type { Asset, Highlight, LibraryItem, Rect, Sequence } from './model.ts'
+import type { Transcripts } from './captions.ts'
 
 /** Raise this and add a migration in parseProject whenever saved data changes shape. */
-export const SCHEMA_VERSION = 1
+export const SCHEMA_VERSION = 2
 
 export interface Project {
   schemaVersion: number
@@ -12,6 +13,10 @@ export interface Project {
   highlights: Highlight[]
   sequences: Sequence[]
   facecamCrops: Record<string, Rect>
+  /** Words per recording. Shared by every Short made from it. */
+  transcripts: Transcripts
+  /** Images, sounds, fonts and colour tables. Their contents are stored separately. */
+  library: LibraryItem[]
   activeAssetId: string | null
   activeSequenceId: string | null
   markInUs: number | null
@@ -27,8 +32,9 @@ export function parseProject(data: unknown): Project {
   if (typeof p.id !== 'string' || typeof p.name !== 'string' || !assets || !p.facecamCrops
     || !Array.isArray(highlights) || !Array.isArray(sequences)
     || highlights.some((h) => !assets[h.assetId])
-    || sequences.some((q) => q.tracks.some((t) => t.clips.some((c) => !assets[c.assetId])))) {
+    || sequences.some((q) => q.tracks.some((t) => t.clips.some((c) => !c.content && !assets[c.assetId])))) {
     throw new Error('This project is damaged and can\'t be opened.')
   }
-  return p as Project
+  // Version 1 had no transcripts or library. Everything it did have still means the same.
+  return { ...p, schemaVersion: SCHEMA_VERSION, transcripts: p.transcripts ?? {}, library: p.library ?? [] } as Project
 }
