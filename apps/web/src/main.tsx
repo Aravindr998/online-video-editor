@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client'
 import { App } from './App.tsx'
 import { missingFeatures } from './engine/support.ts'
 import { restoreLastProject } from './project.ts'
+import { startUpdates } from './updates.ts'
 import './styles.css'
 
 const missing = missingFeatures()
@@ -15,3 +16,4 @@ createRoot(document.getElementById('root')!).render(
       </div>
     : <App notice={notice} />,
 )
+void startUpdates()

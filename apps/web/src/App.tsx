@@ -1,5 +1,5 @@
 import { Download, Files, Info, Keyboard, Redo2, Settings2, Undo2, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { sequenceAssetId, sequenceAssetIds } from '@editor/core'
 import { onKeyDown } from './commands.ts'
 import { chooseDestination, chooseFolder, clearOldExports } from './engine/exportShort.ts'
@@ -7,6 +7,7 @@ import { pickVideo } from './engine/media.ts'
 import { enqueue, isBusy, useQueue } from './exportQueue.ts'
 import { importRecording, reconnect, saveNow } from './project.ts'
 import useStore, { useActiveSequence } from './store.ts'
+import { applyUpdate, hasUpdate, onUpdate } from './updates.ts'
 import { CropEditor } from './ui/CropEditor.tsx'
 import { DiagnosticsDialog, OutputDialog, ShortcutsDialog } from './ui/Dialogs.tsx'
 import { Inspector } from './ui/Inspector.tsx'
@@ -29,6 +30,7 @@ export function App({ notice }: { notice: string | null }) {
   const [inspecting, setInspecting] = useState(true)
   const jobs = useQueue((s) => s.jobs)
   const exporting = useQueue(isBusy)
+  const update = useSyncExternalStore(onUpdate, hasUpdate)
   const single = useStore((s) => s.view.single)
   const selected = useStore((s) => s.selection.length > 0)
   const sequences = useStore((s) => s.sequences)
@@ -125,6 +127,7 @@ export function App({ notice }: { notice: string | null }) {
         <button className="icon" title="Keyboard shortcuts" onClick={() => setDialog('shortcuts')}><Keyboard size={15} /></button>
         <button className="icon" title="About this browser" onClick={() => setDialog('about')}><Info size={15} /></button>
         <button className="icon" title="Output settings" disabled={!sequence} onClick={() => setDialog('output')}><Settings2 size={15} /></button>
+        {update && !exporting && <button title="Saves your project and reloads the page" onClick={applyUpdate}>Update ready</button>}
         <QueueStatus />
         {!exporting && waiting.length > 1 && <button title="Every Short that has no finished file yet, one after another" onClick={onExportAll}><Files size={14} /> Save all {waiting.length}</button>}
         {!exporting && <button className="primary" title="Write the finished video file" disabled={!sequence || !connected} onClick={onExport}><Download size={14} /> Export</button>}

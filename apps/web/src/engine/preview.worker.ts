@@ -219,7 +219,7 @@ self.onmessage = async ({ data }: MessageEvent<PreviewMessage>) => {
         plan = { ...planSources(sequence), ...(data.captions && { captions: data.captions }) }
         // Everything already loaded is drawn at once; the rest appears when it is ready.
         void loadVisuals(compositor, sequence, plan).then((added) => {
-          if (added && sequence === data.sequence && !playing && loaded.size) draw(shown)
+          if (added && sequence && !playing && loaded.size) draw(shown)
         }).catch(fail)
         const ids = new Set(plan.runs.map((r) => r.id))
         compositor.keepSources(ids)

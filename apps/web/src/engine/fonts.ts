@@ -11,6 +11,7 @@ import notoHindi from '@fontsource/noto-sans-devanagari/files/noto-sans-devanaga
 import notoMl from '@fontsource/noto-sans-malayalam/files/noto-sans-malayalam-malayalam-800-normal.woff2?url'
 import notoTamil from '@fontsource/noto-sans-tamil/files/noto-sans-tamil-tamil-800-normal.woff2?url'
 import type { TextStyle } from '@editor/core'
+import { fontsChanged } from '@editor/renderer'
 import { loadItem } from './storage.ts'
 
 /* All bundled fonts are under the SIL Open Font License. */
@@ -38,18 +39,21 @@ const FACES: Face[] = [
 export const FONT_NAMES = ['Montserrat', 'Luckiest Guy', 'Anton', 'Bangers', 'Baloo Chettan 2', 'Noto Sans Malayalam', 'Noto Sans Tamil', 'Noto Sans Devanagari']
 
 const loading = new Map<string, Promise<void>>()
+const ready = new Set<string>()
 const target = () => ('document' in globalThis ? document.fonts : (self as unknown as { fonts: FontFaceSet }).fonts)
 
-/** Loads what these texts need. Resolves true if anything was new. */
+/** Loads what these texts need. Resolves true if any of it was not ready yet. */
 export async function loadFonts(texts: { style: TextStyle; text: string }[]): Promise<boolean> {
-  const before = loading.size
+  let waited = false
   const wait: Promise<void>[] = []
   const load = (key: string, make: () => Promise<FontFace>) => {
     if (!loading.has(key)) {
       loading.set(key, make().then(async (face) => { target().add(await face.load()) })
         .catch((error) => console.warn(`Could not load the font ${key}`, error)))
     }
-    wait.push(loading.get(key)!)
+    if (ready.has(key)) return
+    waited = true
+    wait.push(loading.get(key)!.then(() => { ready.add(key) }))
   }
   for (const { style, text } of texts) {
     for (const f of FACES) {
@@ -66,5 +70,6 @@ export async function loadFonts(texts: { style: TextStyle; text: string }[]): Pr
     }
   }
   await Promise.all(wait)
-  return loading.size > before
+  if (waited) fontsChanged()
+  return waited
 }

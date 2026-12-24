@@ -1,6 +1,8 @@
-import { useMemo, useRef, useState, type PointerEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { divider, setDivider, updateClips, type Clip, type Sequence } from '@editor/core'
 import { measureText } from '@editor/renderer'
+import { loadFonts } from '../engine/fonts.ts'
+import { textsOf } from '../engine/visuals.ts'
 import useStore, { useClip } from '../store.ts'
 import { usePlayhead } from './controls.tsx'
 
@@ -81,7 +83,9 @@ const textSize = (clip: Clip, sequence: Sequence) => {
 const shownWidth = (clip: Clip, sequence: Sequence) => textSize(clip, sequence)?.w ?? clip.region.w
 
 function FreeBox({ clip, sequence, onMove, onResize }: { clip: Clip; sequence: Sequence; onMove: (e: PointerEvent) => void; onResize: (e: PointerEvent) => void }) {
-  const size = useMemo(() => textSize(clip, sequence), [clip, sequence])
+  const [fonts, setFonts] = useState(0)
+  useEffect(() => { void loadFonts(textsOf(sequence)).then((added) => { if (added) setFonts((n) => n + 1) }) }, [sequence])
+  const size = useMemo(() => textSize(clip, sequence), [clip, sequence, fonts])
   const r = clip.region
   const [w, h] = [size?.w ?? r.w, size?.h ?? r.h]
   const scale = clip.look?.scale ?? 1

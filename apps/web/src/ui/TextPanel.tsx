@@ -7,7 +7,7 @@ import {
 import { FONT_NAMES } from '../engine/fonts.ts'
 import { LANGUAGES, MODELS, transcribe } from '../engine/speech.ts'
 import { addToLibrary, pickFiles, saveAs } from '../project.ts'
-import useStore, { captionsOf, useActiveSequence } from '../store.ts'
+import useStore, { captionsOf, editAndSelect, useActiveSequence } from '../store.ts'
 import { Check, ColorField, percent, Section, Select, Slider } from './controls.tsx'
 import { program } from './ProgramMonitor.tsx'
 import { playhead } from './transport.tsx'
@@ -92,16 +92,16 @@ export function TextPanel({ onError }: { onError: (error: unknown) => void }) {
     <>
       <Section title="Add">
         <div className="chips">
-          <button onClick={() => edit((q) => addText(q, playhead.frame, 'Your text', CAPTION_PRESETS[0]!.settings.style, 'pop'))}><Type size={14} /> Text</button>
+          <button onClick={() => editAndSelect((q) => addText(q, playhead.frame, 'Your text', CAPTION_PRESETS[0]!.settings.style, 'pop'))}><Type size={14} /> Text</button>
           <button onClick={async () => {
             try {
               for (const file of await pickFiles('image/*', true)) {
                 const item = await addToLibrary(file)
-                edit((q) => addImage(q, playhead.frame, item.id, item.width!, item.height!))
+                editAndSelect((q) => addImage(q, playhead.frame, item.id, item.width!, item.height!))
               }
             } catch (error) { onError(error) }
           }}><ImagePlus size={14} /> Image or GIF</button>
-          {['😂', '💀', '🔥', '😱', '❤️', '👀'].map((e) => <button key={e} onClick={() => edit((q) => addText(q, playhead.frame, e, { ...CAPTION_PRESETS[1]!.settings.style, size: 200, outline: 0 }, 'pop'))}>{e}</button>)}
+          {['😂', '💀', '🔥', '😱', '❤️', '👀'].map((e) => <button key={e} onClick={() => editAndSelect((q) => addText(q, playhead.frame, e, { ...CAPTION_PRESETS[1]!.settings.style, size: 200, outline: 0 }, 'pop'))}>{e}</button>)}
         </div>
       </Section>
       <Section title="Captions">

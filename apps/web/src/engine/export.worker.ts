@@ -1,6 +1,6 @@
 import {
   AudioSample, AudioSampleSource, CanvasSource, Mp4OutputFormat, Output, Quality, StreamTarget, VideoSampleSink, WebMOutputFormat,
-  type Input, type StreamTargetChunk,
+  type Input, type InputVideoTrack, type StreamTargetChunk,
 } from 'mediabunny'
 import { evaluateFrame, framesToUs, planSources, type Asset, type CaptionPlan, type Sequence, type SourceRun } from '@editor/core'
 import { Compositor } from '@editor/renderer'
@@ -84,6 +84,17 @@ class Canceled extends Error {}
 /** Start decoding the next cut this many frames early, while the current one is still being encoded. */
 const LOOKAHEAD = 60
 
+/**
+ * Graphics cards can return damaged frames without an error when many videos are being decoded: we saw it once with
+ * eight browsers running. Decoding in software costs about 8% of the speed. HEVC, for one, only works on the card.
+ */
+async function exactSink(track: InputVideoTrack) {
+  const software = { hardwareAcceleration: 'prefer-software' } as const
+  const config = await track.getDecoderConfig()
+  const { supported } = config ? await VideoDecoder.isConfigSupported({ ...config, ...software }).catch(() => ({ supported: false })) : { supported: false }
+  return new VideoSampleSink(track, supported ? software : undefined)
+}
+
 async function renderVideo(
   inputs: Map<string, Input>, target: CanvasSource, compositor: Compositor, sequence: Sequence, assets: Record<string, Asset>,
   captions: CaptionPlan | undefined, step: number, scale: number,
@@ -92,7 +103,7 @@ async function renderVideo(
   const plan = { ...planSources(sequence), ...(captions && { captions }) }
   const sinks = new Map<string, VideoSampleSink>()
   for (const { assetId } of plan.runs) {
-    if (!sinks.has(assetId)) sinks.set(assetId, new VideoSampleSink((await inputs.get(assetId)!.getPrimaryVideoTrack())!))
+    if (!sinks.has(assetId)) sinks.set(assetId, await exactSink((await inputs.get(assetId)!.getPrimaryVideoTrack())!))
   }
   const readers = new Map<SourceRun, { reader: RunReader; next: Promise<DecodedFrame | null> }>()
   try {

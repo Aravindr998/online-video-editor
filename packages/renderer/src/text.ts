@@ -2,7 +2,13 @@ import type { TextBlock, TextStyle } from '@editor/core'
 
 /** Fonts that cover the scripts most display fonts lack. The browser falls through them word by word. */
 const FALLBACK = '"Baloo Chettan 2", "Baloo Thambi 2", "Baloo 2", "Noto Sans Malayalam", "Noto Sans Tamil", "Noto Sans Devanagari", system-ui, sans-serif'
-export const cssFont = (style: TextStyle, size: number) => `800 ${size}px "${style.font}", ${FALLBACK}`
+/**
+ * In a worker, Chrome never looks at a font string again: used once before its font has loaded, it shows the
+ * fallback for ever. A made-up last family makes the string new. Call this after adding fonts.
+ */
+let version = 0
+export const fontsChanged = () => { version++ }
+export const cssFont = (style: TextStyle, size: number) => `800 ${size}px "${style.font}", ${FALLBACK}, "v${version}"`
 
 export const textKey = (text: TextBlock, scale: number, shadow = 0) => JSON.stringify([text, scale, shadow])
 

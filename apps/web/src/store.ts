@@ -234,6 +234,15 @@ const useStore = create<EditorState>()((set, get) => {
 export default useStore
 export const useActiveSequence = () => useStore((s) => s.sequences.find((q) => q.id === s.activeSequenceId) ?? null)
 
+/** Adds something and selects it, so it can be changed right away. */
+export function editAndSelect(change: (sequence: Sequence) => Sequence) {
+  const { edit } = useStore.getState()
+  const clips = () => { const s = useStore.getState(); return allClips(s.sequences.find((q) => q.id === s.activeSequenceId)!) }
+  const known = new Set(clips().map((c) => c.id))
+  edit(change)
+  useStore.setState({ selection: clips().filter((c) => !known.has(c.id)).map((c) => c.id) })
+}
+
 /** Captions of a Short, worked out once per change. */
 const plans = new WeakMap<Sequence, { words: Transcripts; plan: CaptionPlan | undefined }>()
 export function captionsOf(sequence: Sequence, transcripts: Transcripts): CaptionPlan | undefined {
