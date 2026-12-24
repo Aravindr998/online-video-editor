@@ -96,6 +96,8 @@ try {
   for (const frame of samples) {
     await page.getByLabel('Short position').fill(String(frame))
     await page.waitForTimeout(500)
+    await page.locator('.stage > canvas[data-settled=true]').waitFor()
+    await page.waitForTimeout(150)
     previews.push(await canvasPixels(page))
   }
   await page.screenshot({ path: join(work, 'editor.png') })
