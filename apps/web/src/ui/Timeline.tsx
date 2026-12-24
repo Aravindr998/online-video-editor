@@ -111,7 +111,8 @@ export function Timeline({ connected }: { connected: boolean }) {
     const next = e.shiftKey
       ? isSelected ? selection.filter((s) => !linked.has(s)) : [...selection, ...linked]
       : isSelected ? selection : [...linked]
-    useStore.setState({ selection: next })
+    // The clicked clip first: the inspector shows that one of a linked group.
+    useStore.setState({ selection: next.includes(id) ? [id, ...next.filter((s) => s !== id)] : next })
     if (e.shiftKey) return
     const clip = allClips(sequence).find((c) => c.id === id)!
     const moving = kind === 'move' ? withLinked(sequence, next) : linked

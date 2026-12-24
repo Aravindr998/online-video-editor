@@ -66,7 +66,7 @@ class Denoise extends AudioWorkletProcessor {
     this.window = Float32Array.from({ length: SIZE }, (_, i) => Math.sin((Math.PI * (i + 0.5)) / SIZE))
     this.channels = [0, 1].map(() => ({
       input: new Float32Array(SIZE), output: new Float32Array(SIZE), ready: new Float32Array(HOP),
-      noise: new Float32Array(SIZE / 2 + 1).fill(-1), gain: new Float32Array(SIZE / 2 + 1).fill(1),
+      noise: new Float32Array(SIZE / 2 + 1).fill(-1), level: new Float32Array(SIZE / 2 + 1), gain: new Float32Array(SIZE / 2 + 1).fill(1),
     }))
     this.at = 0
     this.re = new Float32Array(SIZE)
@@ -90,15 +90,22 @@ class Denoise extends AudioWorkletProcessor {
   frame(s) {
     const { re, im, window } = this
     for (let i = 0; i < SIZE; i++) { re[i] = s.input[i] * window[i]; im[i] = 0 }
+    // Before the sound starts there is nothing to learn from.
+    let started = false
+    for (let i = 0; i < HOP && !started; i++) started = Math.abs(s.input[i]) > 1e-6
     s.input.copyWithin(0, HOP)
     fft(re, im, false)
     const floor = 1 - 0.95 * this.strength
     for (let k = 0; k <= SIZE / 2; k++) {
       const size = Math.hypot(re[k], im[k])
-      if (s.noise[k] < 0) s.noise[k] = size
-      // Falls quickly to a quieter level, rises slowly, so speech isn't learned as noise.
-      s.noise[k] += (size - s.noise[k]) * (size < s.noise[k] ? 0.1 : 0.0015)
-      const wanted = Math.max(floor, 1 - (s.noise[k] * 2.2 * this.strength) / (size + 1e-9))
+      if (started) {
+        // Averaged first: noise jumps around, and its quietest moments say little about its level.
+        if (s.noise[k] < 0) s.noise[k] = s.level[k] = size
+        s.level[k] += (size - s.level[k]) * 0.08
+        // Falls quickly to a quieter level, rises slowly, so speech isn't learned as noise.
+        s.noise[k] += (s.level[k] - s.noise[k]) * (s.level[k] < s.noise[k] ? 0.1 : 0.0008)
+      }
+      const wanted = Math.max(floor, 1 - (Math.max(0, s.noise[k]) * 2.2 * this.strength) / (size + 1e-9))
       s.gain[k] += (wanted - s.gain[k]) * (wanted > s.gain[k] ? 0.6 : 0.25)
       re[k] *= s.gain[k]; im[k] *= s.gain[k]
       if (k > 0 && k < SIZE / 2) { re[SIZE - k] *= s.gain[k]; im[SIZE - k] *= s.gain[k] }

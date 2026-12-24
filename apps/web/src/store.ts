@@ -87,6 +87,8 @@ interface EditorState {
 const useStore = create<EditorState>()((set, get) => {
   const active = () => get().sequences.find((q) => q.id === get().activeSequenceId)
   const replace = (next: Sequence, history?: History) => set((s) => {
+    // The finished file no longer shows this version.
+    if (next.status === 'exported') next = { ...next, status: 'draft' }
     const ids = new Set(allClips(next).map((c) => c.id))
     return {
       sequences: s.sequences.map((q) => (q.id === next.id ? next : q)),
