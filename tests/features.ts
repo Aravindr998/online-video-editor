@@ -1030,8 +1030,9 @@ const parts: Parts = {
     await t.page.getByText('"song" is used in a Short').waitFor()
     assert.equal(await cards.count(), 3)
     await t.page.waitForTimeout(800)
+    const kept = await clips.count() // Before the reload: just after it there are none for a moment.
     await t.page.reload()
-    await t.page.waitForFunction((n) => document.querySelectorAll('[data-clip]').length === n, await clips.count())
+    await t.page.waitForFunction((n) => document.querySelectorAll('[data-clip]').length === n, kept)
     await t.tab('Media')
     assert.equal(await cards.count(), 3)
     t.step('what is used is kept, also after a reload')

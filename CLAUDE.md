@@ -4,7 +4,7 @@ A web app that turns multi-hour YouTube gaming livestreams (5–20 GB) into vert
 
 Workflow: import once → scrub → mark highlight → create sequence → facecam/gameplay layout → effects, captions, audio → preview → export → next Short from the same source.
 
-**Current state (2026-12-25):** https://shorts-editor.pages.dev still runs milestone 1, saving, the timeline and undo. Everything since then (gameplay repositioning, M3–M6, M7 without cloud sync, and the second round of editing tools) works in this code but **is not deployed yet**. It has only been tested with synthetic footage and computer-made English speech; try it on a real livestream first. Finding laughter runs, but nobody has tried it on real laughter yet.
+**Current state (2026-12-25):** https://shorts-editor.pages.dev runs everything in this code: M1–M6, M7 without cloud sync, and the second round of editing tools. All browser suites except speech and laughter pass on the live site. It has only been tested with synthetic footage and computer-made English speech, not yet with a real livestream. Finding laughter runs, but nobody has tried it on real laughter yet.
 
 ## Status rules
 
@@ -207,7 +207,7 @@ The e2e test compares preview pixels with the exported file, checks audio sync, 
 Static hosting only. Build command `npm run build`, output folder `apps/web/dist`, Node 24 (`.node-version`).
 
 - **Host: Cloudflare Pages**, project `shorts-editor` (`wrangler.jsonc`), live at https://shorts-editor.pages.dev.
-  - `npm run deploy` publishes to production. Only run it when the user asks. A new machine needs `npx wrangler login` first.
+  - `npm run deploy` publishes to production. Only run it when the user asks. A new machine needs `npx wrangler login` first. Wrangler needs Node 22.19 or newer; with an older one, build, then run `npx -y -p node@24 -c "node node_modules/wrangler/bin/wrangler.js pages deploy --branch main"`.
   - `E2E_URL=https://shorts-editor.pages.dev/ node tests/e2e.ts` tests the live site. Run it after each deploy, and the other `tests/*.ts` suites the same way.
   - The project was created with `--force` to get Pages rather than Workers. Don't pass it again.
 - **Netlify:** also works as is; it reads `_headers` too.
@@ -364,7 +364,7 @@ Section numbers 4–19 follow the original specification; 20 covers the web depl
 
 ## 20. Web platform
 - [x] Runs entirely in the browser with no server; CSP and security headers
-- [~] Deployed to https://shorts-editor.pages.dev — an older version
+- [x] Deployed to https://shorts-editor.pages.dev
 - [x] Unsupported-browser message; diagnostics (codecs, WebGPU, storage)
 - [x] Local project storage, autosave, reopening after a reload or crash
 - [x] Project file export and import
