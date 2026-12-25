@@ -2,7 +2,7 @@ import { create } from 'zustand'
 import {
   allClips, applyLayout, applyShortsLayout, applyTemplate, CAPTION_PRESETS, captionCues, createSequence, DEFAULT_FACECAM_CROP, duplicateSequence, hasShortsLayout,
   sequenceAssetId, setFacecamCrop,
-  type Asset, type CaptionPlan, type Clipboard, type Highlight, type Layout, type LibraryItem, type Rect, type Sequence, type Template, type Transcripts, type Word,
+  type Asset, type CaptionPlan, type Clipboard, type EffectTarget, type Highlight, type Layout, type LibraryItem, type Rect, type Sequence, type Template, type Transcripts, type Word,
 } from '@editor/core'
 
 export type MonitorName = 'source' | 'program'
@@ -14,9 +14,19 @@ export const DEFAULT_PROJECT_NAME = 'Untitled project'
 interface History { past: Sequence[]; future: Sequence[]; lastKey: string | null; lastAt: number }
 const MAX_UNDO = 200
 
-export type SidebarTab = 'project' | 'layout' | 'effects' | 'text' | 'audio'
+export type SidebarTab = 'project' | 'media' | 'layout' | 'effects' | 'text' | 'audio'
 /** How the program monitor looks. Never affects the exported file. */
-export interface View { scale: number; plain: boolean; safeAreas: boolean; single: boolean; reactions: boolean }
+export interface View { scale: number; plain: boolean; safeAreas: boolean; safe: SafeAreas; single: boolean; reactions: boolean }
+/** How much of each side the apps cover, as a share of the picture. */
+export interface SafeAreas { top: number; bottom: number; right: number }
+export const USUAL_SAFE: SafeAreas = { top: 0.08, bottom: 0.2, right: 0.14 }
+const SAFE = 'safe-areas'
+export function setSafeAreas(change: Partial<SafeAreas>) {
+  const safe = { ...useStore.getState().view.safe, ...change }
+  localStorage.setItem(SAFE, JSON.stringify(safe))
+  useStore.setState((s) => ({ view: { ...s.view, safe } }))
+}
+const readSafeAreas = (): SafeAreas => { try { return { ...USUAL_SAFE, ...JSON.parse(localStorage.getItem(SAFE) ?? '{}') } } catch { return USUAL_SAFE } }
 
 const TEMPLATES = 'templates'
 interface SavedTemplates { list: Template[]; defaultId: string | null }
@@ -48,6 +58,12 @@ interface EditorState {
   selection: string[]
   /** Whether trims and deletes close the space they leave. */
   ripple: boolean
+  /** What dragging or clicking the timeline does: move, move between the neighbours, or cut. Not saved. */
+  tool: 'move' | 'slide' | 'blade'
+  /** The clip whose mask is being changed on the picture. Not saved. */
+  masking: { clipId: string; drawing: boolean } | null
+  /** Which layer new effects change; `auto` leaves it to each effect. Not saved. */
+  effectTarget: 'auto' | EffectTarget
   projectId: string
   projectName: string
   saveState: SaveState
@@ -64,8 +80,8 @@ interface EditorState {
   markOutUs: number | null
   focused: MonitorName
   croppingSequenceId: string | null
-  /** Adds a recording that was just opened. */
-  addAsset(asset: Asset): void
+  /** Adds a recording that was just opened. Without `show`, the source monitor stays on the current one. */
+  addAsset(asset: Asset, show?: boolean): void
   selectAsset(id: string): void
   setMark(edge: 'in' | 'out', us: number): void
   addHighlight(): void
@@ -107,11 +123,11 @@ const useStore = create<EditorState>()((set, get) => {
   }
   return {
     projectId: crypto.randomUUID(), projectName: DEFAULT_PROJECT_NAME, saveState: 'idle', connected: {},
-    history: {}, selection: [], ripple: true,
+    history: {}, selection: [], ripple: true, tool: 'move', masking: null, effectTarget: 'auto',
     assets: {}, activeAssetId: null, highlights: [], sequences: [], activeSequenceId: null,
     facecamCrops: {}, markInUs: null, markOutUs: null, focused: 'source', croppingSequenceId: null,
     templates: readTemplates(), transcripts: {}, library: [], tab: 'project', clipboard: null,
-    view: { scale: 1, plain: false, safeAreas: false, single: false, reactions: false },
+    view: { scale: 1, plain: false, safeAreas: false, safe: readSafeAreas(), single: false, reactions: false },
 
     setTemplates: (templates) => {
       localStorage.setItem(TEMPLATES, JSON.stringify(templates))
@@ -163,7 +179,8 @@ const useStore = create<EditorState>()((set, get) => {
       const sequence = active()
       if (!sequence) return
       if (!hasShortsLayout(sequence)) get().applyLayout()
-      get().edit((q) => applyLayout(q, layout), 'layout')
+      // Going from one layout with a moving backdrop to another keeps the one that was chosen.
+      get().edit((q) => applyLayout(q, layout.background?.type === 'animated' && q.background?.type === 'animated' ? { ...layout, background: q.background } : layout), 'layout')
     },
     useTemplate: (template) => {
       const s = get()
@@ -173,10 +190,10 @@ const useStore = create<EditorState>()((set, get) => {
       if (!s.facecamCrops[assetId] && !template.facecamCrop) set({ croppingSequenceId: s.activeSequenceId })
     },
 
-    addAsset: (asset) => set((s) => ({
-      assets: { ...s.assets, [asset.id]: asset }, activeAssetId: asset.id,
+    addAsset: (asset, show = true) => set((s) => ({
+      assets: { ...s.assets, [asset.id]: asset },
       connected: { ...s.connected, [asset.id]: true },
-      markInUs: null, markOutUs: null, focused: 'source',
+      ...((show || !s.activeAssetId) && { activeAssetId: asset.id, markInUs: null, markOutUs: null, focused: 'source' }),
     })),
     selectAsset: (id) => set((s) => (id === s.activeAssetId ? s : {
       activeAssetId: id, markInUs: null, markOutUs: null, focused: 'source',

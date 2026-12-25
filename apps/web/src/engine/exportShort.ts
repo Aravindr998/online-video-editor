@@ -1,4 +1,4 @@
-import { audioClips, speechSpans, type Asset, type CaptionPlan, type Sequence } from '@editor/core'
+import { audioClips, expandCompounds, speechSpans, type Asset, type CaptionPlan, type Sequence } from '@editor/core'
 import type { ExportCommand, ExportEvent } from './export.worker.ts'
 import { getFile } from './media.ts'
 import { MIX_CHUNK_SECONDS, MixRenderer } from './mix.ts'
@@ -54,7 +54,8 @@ async function temporary(name: string): Promise<Destination> {
   return { handle: await root.getFileHandle(`${TEMP}${crypto.randomUUID()}`, { create: true }), name, download: true }
 }
 
-export function startExport(sequence: Sequence, assets: Record<string, Asset>, captions: CaptionPlan | undefined, destination: Destination, onEvent: (event: ExportEvent) => void) {
+export function startExport(whole: Sequence, assets: Record<string, Asset>, captions: CaptionPlan | undefined, destination: Destination, onEvent: (event: ExportEvent) => void) {
+  const sequence = expandCompounds(whole)
   const worker = new Worker(new URL('./export.worker.ts', import.meta.url), { type: 'module' })
   const send = (command: ExportCommand, transfer: Transferable[] = []) => worker.postMessage(command, transfer)
   const files = Object.fromEntries(Object.keys(assets).map((id) => [id, getFile(id)]))

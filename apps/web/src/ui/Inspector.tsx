@@ -1,24 +1,26 @@
-import { ChevronRight, Diamond, Snowflake, Trash2 } from 'lucide-react'
+import { ChevronRight, Diamond, PenLine, Snowflake, Spline, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import {
-  clipSpeed, EFFECTS, getEffect, getFacecamCrop, getFraming, keyed, LAYOUTS, MAX_ZOOM, setKey, setSpeed, updateClips,
-  type Blend, type Clip, type ColorSettings, type Ease, type EffectTarget, type KeyProp, type LayoutTransition, type Look, type Sequence,
+  breakCompound, clipSpeed, EASE_CURVES, EFFECTS, getEffect, getFacecamCrop, getFraming, keyed, LAYOUTS, MASK_SHAPES, MAX_ZOOM, reverseClips, setKey, setSpeed, updateClips,
+  type Blend, type Clip, type ColorSettings, type Ease, type EffectTarget, type Keyframe, type KeyProp, type LayoutTransition, type Look, type Mask, type Sequence,
 } from '@editor/core'
 import { getFile } from '../engine/media.ts'
 import { clipPeak } from '../engine/mix.ts'
 import { addToLibrary, pickFiles } from '../project.ts'
 import useStore, { useActiveSequence, useClip } from '../store.ts'
 import { Check, ColorField, NumberField, percent, Section, Select, Slider, usePlayhead } from './controls.tsx'
+import { KeyGraph, SpeedGraph } from './Graph.tsx'
+import { setMask } from './MaskTools.tsx'
 import { program } from './ProgramMonitor.tsx'
 import { ANIMATIONS, StyleFields } from './TextPanel.tsx'
 import { playhead } from './transport.tsx'
 
 const EASES: { id: Ease; name: string }[] = [
   { id: 'linear', name: 'Linear' }, { id: 'in', name: 'Ease in' }, { id: 'out', name: 'Ease out' }, { id: 'inOut', name: 'Ease in and out' },
-  { id: 'hold', name: 'Hold' }, { id: 'bounce', name: 'Bounce' }, { id: 'elastic', name: 'Elastic' },
+  { id: 'hold', name: 'Hold' }, { id: 'bounce', name: 'Bounce' }, { id: 'elastic', name: 'Elastic' }, { id: 'bezier', name: 'Custom curve' },
 ]
 const KEY_NAMES: Record<KeyProp, string> = {
-  x: 'Move across', y: 'Move down', scale: 'Scale', rotation: 'Rotation', opacity: 'Opacity', zoom: 'Camera zoom', focusX: 'Camera across', focusY: 'Camera down', volume: 'Clip volume', intensity: 'Strength',
+  x: 'Move across', y: 'Move down', scale: 'Scale', scaleX: 'Width', scaleY: 'Height', rotation: 'Rotation', opacity: 'Opacity', zoom: 'Camera zoom', focusX: 'Camera across', focusY: 'Camera down', volume: 'Clip volume', intensity: 'Strength',
 }
 const COLORS: [keyof ColorSettings, string][] = [
   ['exposure', 'Exposure'], ['contrast', 'Contrast'], ['saturation', 'Saturation'], ['temperature', 'Warmth'], ['tint', 'Tint'], ['highlights', 'Highlights'], ['shadows', 'Shadows'],
@@ -29,6 +31,9 @@ const FILTERS: { name: string; color: ColorSettings }[] = [
   { name: 'Bright cam', color: { exposure: 0.15, shadows: 0.3, saturation: 0.1 } }, { name: 'Grey', color: { saturation: -1, contrast: 0.15 } },
 ]
 let copiedKeys: Clip['keys'] | null = null
+/** A custom curve starts as the one that was there. */
+const withEase = ({ curve, ...key }: Keyframe, ease: Ease): Keyframe =>
+  (ease === 'bezier' ? { ...key, ease, curve: curve ?? EASE_CURVES[key.ease] ?? EASE_CURVES.inOut! } : { ...key, ease })
 
 export function Inspector({ onClose, onError }: { onClose: () => void; onError: (error: unknown) => void }) {
   const sequence = useActiveSequence()
@@ -45,7 +50,7 @@ export function Inspector({ onClose, onError }: { onClose: () => void; onError: 
 function title(clip: Clip, sequence: Sequence) {
   const { content } = clip
   if (content?.type === 'effect') return getEffect(content.effect)?.name ?? 'Effect'
-  if (content) return { text: 'Text', image: 'Image', sound: 'Sound', layout: 'Layout change' }[content.type]
+  if (content) return { text: 'Text', image: 'Image', sound: 'Sound', layout: 'Layout change', compound: 'Compound clip' }[content.type]
   return sequence.tracks.find((t) => t.clips.includes(clip))?.name ?? 'Clip'
 }
 
@@ -81,7 +86,7 @@ function ClipFields({ clip, sequence, onError }: { clip: Clip; sequence: Sequenc
   const region = (key: 'x' | 'y' | 'w' | 'h', size: number, label: string) => (
     <NumberField label={label} value={Math.round(clip.region[key] * size)} onChange={(v) => set((c) => ({ ...c, region: { ...c.region, [key]: Math.max(key === 'w' || key === 'h' ? 0.01 : -2, v / size) } }), 'region')} />
   )
-  const visual = track.kind === 'video' || track.kind === 'overlay'
+  const visual = (track.kind === 'video' || track.kind === 'overlay') && content?.type !== 'compound'
   const several = track.clips.length > 1 && !content && visual
 
   return (
@@ -97,7 +102,7 @@ function ClipFields({ clip, sequence, onError }: { clip: Clip; sequence: Sequenc
       {content?.type === 'effect' && (
         <Section title="Effect">
           <Select label="Effect" value={content.effect} options={EFFECTS} onChange={(effect) => setContent({ effect })} />
-          <Select<EffectTarget> label="On" value={content.target} options={[{ id: 'all', name: 'Whole picture' }, { id: 'facecam', name: 'Facecam' }, { id: 'gameplay', name: 'Gameplay' }]} onChange={(target) => setContent({ target })} />
+          <Select<EffectTarget> label="Apply to" value={content.target} options={[{ id: 'all', name: 'Both' }, { id: 'facecam', name: 'Facecam' }, { id: 'gameplay', name: 'Gameplay' }]} onChange={(target) => setContent({ target })} />
           {animated('intensity', content.intensity, 0, 2, (intensity) => setContent({ intensity }), percent, 1)}
           {getEffect(content.effect)?.speed && <Slider label="Speed" value={content.speed ?? 1} min={0.2} max={3} show={(v) => `${v.toFixed(1)}×`} reset={1} onChange={(speed) => setContent({ speed })} />}
           {getEffect(content.effect)?.direction && <Slider label="Direction" value={content.direction ?? 0} min={0} max={360} step={15} show={(v) => `${v}°`} onChange={(direction) => setContent({ direction })} />}
@@ -112,12 +117,24 @@ function ClipFields({ clip, sequence, onError }: { clip: Clip; sequence: Sequenc
           <Slider label="Frames" value={content.transitionFrames} min={2} max={60} step={1} show={String} onChange={(transitionFrames) => setContent({ transitionFrames })} />
         </Section>
       )}
+      {content?.type === 'compound' && (
+        <Section title="Compound clip">
+          <input className="wide" aria-label="Name of the compound clip" value={content.name} onChange={(e) => setContent({ name: e.target.value })} />
+          <p className="dim">{content.tracks.reduce((n, t) => n + t.clips.length, 0)} clips that move, cut and trim as one.</p>
+          <button className="wide" onClick={() => edit((q) => breakCompound(q, clip.id))}>Take apart</button>
+        </Section>
+      )}
       {!content && (
         <Section title="Speed">
           <div className="chips">
-            {[0.25, 0.5, 1, 1.5, 2, 4].map((s) => <button key={s} aria-pressed={clipSpeed(clip) === s} disabled={clipSpeed(clip) === 0} onClick={() => edit((q) => setSpeed(q, [clip.id], s))}>{s}×</button>)}
+            {[0.25, 0.5, 1, 1.5, 2, 4].map((s) => <button key={s} aria-pressed={!clip.curve && Math.abs(clipSpeed(clip)) === s} disabled={clipSpeed(clip) === 0} onClick={() => edit((q) => setSpeed(q, [clip.id], s))}>{s}×</button>)}
           </div>
-          {clipSpeed(clip) === 0 && <p className="dim"><Snowflake size={12} /> Frozen frame</p>}
+          {clipSpeed(clip) === 0 ? <p className="dim"><Snowflake size={12} /> Frozen frame</p> : (
+            <>
+              <Check label="Play backwards" on={clipSpeed(clip) < 0} title="Picture and sound (R)" onChange={() => edit((q) => reverseClips(q, [clip.id]))} />
+              <SpeedGraph clip={clip} sequence={sequence} />
+            </>
+          )}
         </Section>
       )}
       {track.kind === 'audio' && (
@@ -141,6 +158,17 @@ function ClipFields({ clip, sequence, onError }: { clip: Clip; sequence: Sequenc
           </div>
           {animated('scale', look.scale ?? 1, 0.1, 3, (scale) => setLook({ scale }), percent, 1)}
           {animated('rotation', look.rotation ?? 0, -180, 180, (rotation) => setLook({ rotation }), (v) => `${Math.round(v)}°`, 0, 1)}
+          {content?.type !== 'text' && (
+            <details open={[look.scaleX, look.scaleY, look.anchor, clip.keys?.scaleX, clip.keys?.scaleY].some(Boolean)}><summary>Stretch and anchor point</summary>
+              {animated('scaleX', look.scaleX ?? 1, 0.1, 3, (scaleX) => setLook({ scaleX }), percent, 1)}
+              {animated('scaleY', look.scaleY ?? 1, 0.1, 3, (scaleY) => setLook({ scaleY }), percent, 1)}
+              {(['x', 'y'] as const).map((axis) => (
+                <Slider key={axis} label={axis === 'x' ? 'Anchor across' : 'Anchor down'} value={look.anchor?.[axis] ?? 0.5} min={0} max={1} show={percent} reset={0.5}
+                  onChange={(v) => setLook({ anchor: { x: 0.5, y: 0.5, ...look.anchor, [axis]: v } }, 'anchor')} />
+              ))}
+              <p className="dim">The clip turns and grows around its anchor point.</p>
+            </details>
+          )}
           {animated('opacity', look.opacity ?? 1, 0, 1, (opacity) => setLook({ opacity }), percent, 1)}
           {animated('x', 0, -1, 1, (v) => set((c) => setKey(c, 'x', here(), v), 'x', [clip.id]))}
           {animated('y', 0, -1, 1, (v) => set((c) => setKey(c, 'y', here(), v), 'y', [clip.id]))}
@@ -156,7 +184,8 @@ function ClipFields({ clip, sequence, onError }: { clip: Clip; sequence: Sequenc
           <Select<Blend> label="Blend" value={look.blend ?? 'normal'} options={[{ id: 'normal', name: 'Normal' }, { id: 'screen', name: 'Screen' }, { id: 'add', name: 'Add' }, { id: 'multiply', name: 'Multiply' }]} onChange={(blend) => setLook({ blend })} />
         </Section>
       )}
-      {track.kind === 'video' && (
+      {visual && content?.type !== 'text' && <MaskFields clip={clip} sequence={sequence} whole={wholeLayer} />}
+      {track.kind === 'video' && !content && (
         <>
           {clip.role !== 'facecam' && clip.role !== 'broll' && (
             <Section title="Camera" open={!!clip.keys?.zoom || !!clip.keys?.focusX}>
@@ -192,6 +221,37 @@ function ClipFields({ clip, sequence, onError }: { clip: Clip; sequence: Sequenc
   )
 }
 
+/** Shows only part of a clip: a ready shape, or one drawn on the picture. */
+function MaskFields({ clip, sequence, whole }: { clip: Clip; sequence: Sequence; whole: boolean }) {
+  const masking = useStore((s) => (s.masking?.clipId === clip.id ? s.masking : null))
+  const { mask } = clip
+  const change = (next: Mask | undefined, key?: string) => useStore.getState().edit((q) => setMask(q, clip, next, whole), key && `${key}${clip.id}`)
+  const start = (drawing: boolean) => {
+    // The shape can only be changed where the clip is in view.
+    if (playhead.frame < clip.startFrame || playhead.frame >= clip.startFrame + clip.durationFrames) program.player?.seek(clip.startFrame)
+    useStore.setState({ masking: { clipId: clip.id, drawing } })
+  }
+  const stop = () => useStore.setState({ masking: null })
+  return (
+    <Section title="Mask" open={!!mask}>
+      <div className="chips">
+        {MASK_SHAPES.map((s) => <button key={s.id} onClick={() => { change({ ...s.mask, feather: mask?.feather ?? 0, ...(mask?.invert && { invert: true }) }); start(false) }}>{s.name}</button>)}
+        <button aria-pressed={!!masking?.drawing} title="Draw around the part to keep, on the picture" onClick={() => (masking?.drawing ? stop() : start(true))}><PenLine size={12} /> Draw</button>
+      </div>
+      {masking?.drawing && <p className="dim">Draw around the part to keep, on the picture.</p>}
+      {mask && (
+        <>
+          <button className="wide" aria-pressed={!!masking && !masking.drawing} onClick={() => (masking && !masking.drawing ? stop() : start(false))}><Spline size={14} /> {masking && !masking.drawing ? 'Done' : 'Change the shape on the picture'}</button>
+          <Slider label="Soft edge" value={mask.feather} min={0} max={0.5} show={percent} reset={0} onChange={(feather) => change({ ...mask, feather }, 'feather')} />
+          <Check label="Round the corners" on={mask.smooth} onChange={(smooth) => change({ ...mask, smooth })} />
+          <Check label="Hide the inside instead" on={!!mask.invert} onChange={(invert) => { const { invert: _, ...rest } = mask; change(invert ? { ...rest, invert } : rest) }} />
+          <button className="wide" onClick={() => { stop(); change(undefined) }}><Trash2 size={12} /> Remove the mask</button>
+        </>
+      )}
+    </Section>
+  )
+}
+
 function Keyframes({ clip, sequence }: { clip: Clip; sequence: Sequence }) {
   const { edit } = useStore.getState()
   const change = (next: (c: Clip) => Clip) => edit((q) => updateClips(q, [clip.id], next))
@@ -202,12 +262,12 @@ function Keyframes({ clip, sequence }: { clip: Clip; sequence: Sequence }) {
       {rows.map(([prop, keys]) => (
         <div key={prop}>
           <small>{KEY_NAMES[prop]}</small>
-          <div className="keyline">{keys.map((k) => <i key={k.frame} style={{ left: `${(k.frame / clip.durationFrames) * 100}%` }} />)}</div>
+          <KeyGraph clip={clip} sequence={sequence} prop={prop} keys={keys} name={KEY_NAMES[prop]} />
           {keys.map((k) => (
             <div key={k.frame} className="line">
               <button className="clock" title="Go to this keyframe" onClick={() => program.player?.seek(clip.startFrame + k.frame)}>{((k.frame * sequence.fps.den) / sequence.fps.num).toFixed(2)}</button>
               <span className="grow clock">{k.value.toFixed(2)}</span>
-              <select aria-label="Way to the next keyframe" value={k.ease} onChange={(e) => change((c) => ({ ...c, keys: { ...c.keys, [prop]: c.keys![prop]!.map((o) => (o.frame === k.frame ? { ...o, ease: e.target.value as Ease } : o)) } }))}>
+              <select aria-label="Way to the next keyframe" value={k.ease} onChange={(e) => change((c) => ({ ...c, keys: { ...c.keys, [prop]: c.keys![prop]!.map((o) => (o.frame === k.frame ? withEase(o, e.target.value as Ease) : o)) } }))}>
                 {EASES.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
               </select>
               <button className="icon" title="Remove keyframe" onClick={() => change((c) => setKey(c, prop, k.frame, null))}><Trash2 size={12} /></button>

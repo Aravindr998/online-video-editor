@@ -1,5 +1,5 @@
-import type { Layer, Lut, Pass, Rect, Scene } from '@editor/core'
-import { LAYER_FRAGMENT, LAYER_VERTEX, PASS_FRAGMENT, PASS_VERTEX } from './shaders.ts'
+import type { BackdropFrame, Layer, Lut, Pass, Rect, Scene } from '@editor/core'
+import { BACKDROP_FRAGMENT, LAYER_FRAGMENT, LAYER_VERTEX, PASS_FRAGMENT, PASS_VERTEX } from './shaders.ts'
 import { drawText, textKey } from './text.ts'
 
 type Uniforms = Record<string, WebGLUniformLocation | null>
@@ -15,6 +15,8 @@ export class Compositor {
   #gl: WebGL2RenderingContext
   #layer: Program
   #pass: Program
+  /** Made when first needed. */
+  #backdrop: Program | null = null
   #sources = new Map<string, Texture>()
   #images = new Map<string, AnimatedImage>()
   #luts = new Map<string, { texture: WebGLTexture; size: number }>()
@@ -35,12 +37,15 @@ export class Compositor {
     gl.uniform1i(this.#layer.at.lut!, 1)
   }
 
-  /** Stores a run's current frame. Layers from the same run share it, which keeps them in sync. */
-  setSource(run: string, frame: VideoFrame) {
+  /**
+   * Stores a run's current frame. Layers from the same run share it, which keeps them in sync.
+   * `original` is the size of the recording when the frame comes from a light copy, so blur looks the same.
+   */
+  setSource(run: string, frame: VideoFrame, original?: { width: number; height: number }) {
     const old = this.#sources.get(run)
     const texture = old?.texture ?? this.#makeTexture()
     this.#upload(texture, frame, false)
-    this.#sources.set(run, { texture, width: frame.displayWidth, height: frame.displayHeight, mips: false })
+    this.#sources.set(run, { texture, width: original?.width ?? frame.displayWidth, height: original?.height ?? frame.displayHeight, mips: false })
   }
 
   /** Frees the textures of every run not listed. */
@@ -95,14 +100,22 @@ export class Compositor {
     const [r, g, b] = hex(scene.background ?? '#000000')
     gl.clearColor(r, g, b, 1)
     gl.clear(gl.COLOR_BUFFER_BIT)
-    gl.enable(gl.BLEND)
-    this.#useLayers(scene, !!passes.length)
-    for (const layer of scene.layers) this.#drawLayer(layer, scene, scale)
+    if (scene.backdrop) this.#drawBackdrop(scene.backdrop, scene, !passes.length)
     gl.disable(gl.BLEND)
+    let drawn = 0
+    const drawTo = (end: number, offscreen: boolean) => {
+      if (drawn >= end) return
+      gl.enable(gl.BLEND)
+      this.#useLayers(scene, offscreen)
+      while (drawn < end) this.#drawLayer(scene.layers[drawn++]!, scene, scale)
+      gl.disable(gl.BLEND)
+    }
     passes.forEach((pass, i) => {
+      drawTo(pass.after, true)
       gl.bindFramebuffer(gl.FRAMEBUFFER, i === passes.length - 1 ? null : this.#targets[(i + 1) % 2]!.buffer)
       this.#drawPass(pass, scene, this.#targets[i % 2]!.texture, i === passes.length - 1)
     })
+    drawTo(scene.layers.length, false)
     if (scene.overlays.length) {
       gl.enable(gl.BLEND)
       this.#useLayers(scene, false)
@@ -147,6 +160,7 @@ export class Compositor {
     gl.blendFunc(gl[from], gl[to])
     gl.uniform4f(at.src!, layer.src.x, layer.src.y, layer.src.w, layer.src.h)
     gl.uniform4f(at.dst!, dst.x, dst.y, dst.w, dst.h)
+    gl.uniform4f(at.softEdge!, ...(layer.fade ?? [0, 0, 0, 0]))
     gl.uniform1f(at.rotation!, ((layer.rotation ?? 0) * Math.PI) / 180)
     gl.uniform4f(at.shape!, layer.radius ?? 0, layer.border ?? 0, layer.text ? 0 : (layer.shadow ?? 0), layer.flip ? 1 : 0)
     gl.uniform3f(at.borderColor!, ...hex(layer.borderColor ?? '#ffffff'))
@@ -165,7 +179,26 @@ export class Compositor {
     gl.uniform3f(at.keyRange!, layer.key ? 1 : 0, layer.key?.similarity ?? 0, layer.key?.smoothness ?? 0)
     const cover = layer.cover
     gl.uniform4f(at.cover!, cover?.rect.x ?? 0, cover?.rect.y ?? 0, cover?.rect.w ?? 0, cover?.rect.h ?? 0)
+    const mask = layer.mask
+    gl.uniform1i(at.corners!, mask ? mask.outline.length / 2 : 0)
+    if (mask) {
+      gl.uniform2fv(at['outline[0]']!, mask.outline)
+      gl.uniform2f(at.maskStyle!, mask.feather, mask.invert ? 1 : 0)
+    }
     gl.uniform1i(at.coverMode!, cover ? { blur: 1, pixelate: 2, solid: 3 }[cover.mode] : 0)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  }
+
+  #drawBackdrop({ style, colors, seconds }: BackdropFrame, scene: Scene, toCanvas: boolean) {
+    const gl = this.#gl
+    const { program, at } = this.#backdrop ??= link(gl, PASS_VERTEX, BACKDROP_FRAGMENT)
+    gl.disable(gl.BLEND)
+    gl.useProgram(program)
+    gl.uniform3f(at.canvas!, scene.width, scene.height, toCanvas ? 1 : 0)
+    gl.uniform3f(at.first!, ...hex(colors[0]))
+    gl.uniform3f(at.second!, ...hex(colors[1]))
+    gl.uniform1f(at.seconds!, seconds)
+    gl.uniform1i(at.style!, style)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 
@@ -182,7 +215,7 @@ export class Compositor {
     gl.uniform4f(at.warp!, p.pixelate, p.glitch, p.wave, p.waveAt)
     gl.uniform4f(at.flash!, ...p.flash)
     gl.uniform4f(at.tone!, p.exposure, p.saturation, p.hue, p.vignette)
-    gl.uniform3f(at.extra!, p.glow, p.bars, p.seed)
+    gl.uniform4f(at.extra!, p.glow, p.bars, p.seed, p.radius)
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
   }
 

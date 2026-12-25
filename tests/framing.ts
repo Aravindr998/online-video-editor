@@ -61,6 +61,39 @@ try {
   await page.getByRole('button', { name: 'Add highlight' }).click()
   await page.getByTitle('Create Short from this highlight').click()
   await page.getByRole('button', { name: 'Create Shorts Layout' }).click()
+
+  // Several drags in a row, some past the edge, after a double-click: the browser must not start its own drag-and-drop.
+  await page.evaluate(() => {
+    const seen: string[] = (window as any).interrupted = []
+    addEventListener('pointercancel', () => seen.push('pointercancel'), true)
+  })
+  const cropper = (await page.locator('.cropper').boundingBox())!
+  const cropDrag = async (selector: string, dx: number, dy: number) => {
+    const from = (await page.locator(selector).boundingBox())!
+    const [x, y] = [from.x + from.width / 2, from.y + from.height / 2]
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + dx, y + dy, { steps: 15 })
+    await page.mouse.up()
+    return (await page.locator('.crop').boundingBox())!
+  }
+  await page.locator('.crop').dblclick() // Selects the picture if the page allows it.
+  const corner = await cropDrag('.crop', cropper.width, -cropper.height)
+  assert.ok(Math.abs(corner.y - cropper.y) < 2 && Math.abs(corner.x + corner.width - cropper.x - cropper.width) < 2, 'crop moves to the top right')
+  const narrow = await cropDrag('.crop .w', 40, 0)
+  assert.ok(Math.abs(corner.width - narrow.width - 40) < 2, 'crop gets narrower')
+  const short = await cropDrag('.crop .s', 0, -50)
+  const back = await cropDrag('.crop', -60, 40)
+  assert.deepEqual(await page.evaluate(() => (window as any).interrupted), [], 'the browser took over a crop drag')
+  assert.equal(await page.evaluate(() => getSelection()!.type === 'Range'), false, 'a crop drag selected the page')
+  await page.keyboard.press('ControlOrMeta+a')
+  const selected = await cropDrag('.crop', -30, 20)
+  await page.evaluate(() => getSelection()!.removeAllRanges())
+  assert.ok(Math.abs(back.x - selected.x - 30) < 2 && Math.abs(selected.y - back.y - 20) < 2, 'crop moves while the page is selected')
+  assert.ok(Math.abs(narrow.height - short.height - 50) < 2, 'crop gets shorter')
+  assert.ok(Math.abs(short.x - back.x - 60) < 2 && Math.abs(back.y - short.y - 40) < 2, 'crop moves again')
+  step('facecam crop', 'moved to a corner, narrowed, shortened, moved again')
+
   await page.getByRole('button', { name: 'Done' }).click()
   await settle()
 

@@ -1,5 +1,5 @@
-import { Captions, Download, ImagePlus, Trash2, Type, Upload } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Captions, Clock, Download, ImagePlus, Trash2, Type, Upload } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   addImage, addText, CAPTION_PRESETS, formatSubtitles, framesToUs, linesToWords, mergeWords, parseSubtitles, spokenRanges, wordsToSource,
   type CaptionMode, type CaptionSettings, type Cue, type TextAnimation, type TextStyle,
@@ -8,9 +8,11 @@ import { FONT_NAMES } from '../engine/fonts.ts'
 import { LANGUAGES, MODELS, transcribe } from '../engine/speech.ts'
 import { addToLibrary, pickFiles, saveAs } from '../project.ts'
 import useStore, { captionsOf, editAndSelect, useActiveSequence } from '../store.ts'
+import { runTask, SPEECH_TASK, useTask } from '../tasks.ts'
 import { Check, ColorField, percent, Section, Select, Slider } from './controls.tsx'
 import { program } from './ProgramMonitor.tsx'
 import { playhead } from './transport.tsx'
+import { WordTiming } from './WordTiming.tsx'
 
 const MODES: { id: CaptionMode; name: string }[] = [
   { id: 'highlight', name: 'Light up the word' }, { id: 'karaoke', name: 'Karaoke' }, { id: 'box', name: 'Box behind the word' }, { id: 'words', name: 'Word by word' }, { id: 'plain', name: 'Plain' },
@@ -47,8 +49,7 @@ export function TextPanel({ onError }: { onError: (error: unknown) => void }) {
   const { edit, setWords } = useStore.getState()
   const [language, setLanguage] = useState(() => localStorage.getItem('speech-language') ?? 'ml')
   const [model, setModel] = useState(() => localStorage.getItem('speech-model') ?? MODELS[0]!.id)
-  const [busy, setBusy] = useState<{ text: string; done: number } | null>(null)
-  const stop = useRef<AbortController | null>(null)
+  const busy = useTask(SPEECH_TASK)
   const plan = useMemo(() => sequence && captionsOf(sequence.captions ? sequence : { ...sequence, captions: CAPTION_PRESETS[0]!.settings }, transcripts), [sequence, transcripts])
   if (!sequence) return <p className="dim">Open a Short to add text.</p>
 
@@ -57,24 +58,22 @@ export function TextPanel({ onError }: { onError: (error: unknown) => void }) {
   const ranges = spokenRanges(sequence)
   const chosenModel = MODELS.find((m) => m.id === model) ?? MODELS[0]!
 
-  const listen = async () => {
+  const listen = () => {
     localStorage.setItem('speech-language', language)
     localStorage.setItem('speech-model', chosenModel.id)
-    const control = stop.current = new AbortController()
-    setBusy({ text: 'Starting', done: 0 })
-    try {
+    runTask(SPEECH_TASK, 'Transcribing', async (signal, progress) => {
       let found = 0
       for (const { assetId, fromUs, toUs } of ranges) {
-        await transcribe(assetId, fromUs, toUs, chosenModel.id, language, (text, done) => setBusy({ text, done }), (words, from, to) => {
+        await transcribe(assetId, fromUs, toUs, chosenModel.id, language, (text, done) => progress(done, text), (words, from, to) => {
           found += words.length
           setWords(assetId, mergeWords(useStore.getState().transcripts[assetId] ?? [], words, from, to))
-        }, control.signal)
+        }, signal)
       }
       if (!found) throw new Error('No speech was found in this Short.')
       if (!useStore.getState().sequences.find((q) => q.id === sequence.id)?.captions) {
         useStore.setState((s) => ({ sequences: s.sequences.map((q) => (q.id === sequence.id ? { ...q, captions: CAPTION_PRESETS[0]!.settings } : q)) }))
       }
-    } catch (error) { if ((error as Error).name !== 'AbortError') onError(error) } finally { setBusy(null) }
+    }).catch(onError)
   }
   const importFile = async () => {
     const [file] = await pickFiles('.srt,.vtt')
@@ -108,7 +107,7 @@ export function TextPanel({ onError }: { onError: (error: unknown) => void }) {
         <Select label="Language" value={language} options={LANGUAGES} onChange={setLanguage} />
         <Select label="Quality" value={chosenModel.id} options={MODELS} onChange={setModel} />
         {busy
-          ? <div className="task"><span>{busy.text}…</span><progress value={busy.done || undefined} /><button onClick={() => stop.current?.abort()}>Stop</button></div>
+          ? <div className="task"><span>{busy.name}…</span><progress value={busy.done || undefined} /><button onClick={busy.cancel}>Stop</button></div>
           : <button className="primary wide" disabled={ranges.some((r) => !connected[r.assetId])} title={`Runs on this computer. The model (about ${chosenModel.megabytes} MB) is downloaded once from huggingface.co.`} onClick={listen}>
               <Captions size={14} /> Make captions</button>}
         <div className="chips">
@@ -145,6 +144,7 @@ export function TextPanel({ onError }: { onError: (error: unknown) => void }) {
 function CueRow({ cue, seconds }: { cue: Cue; seconds: number }) {
   const original = cue.words.map((w) => w.text).join(' ')
   const [text, setText] = useState(original)
+  const [timing, setTiming] = useState(false)
   useEffect(() => setText(original), [original])
   const write = (next: string) => {
     if (next.trim() === original) return
@@ -160,11 +160,15 @@ function CueRow({ cue, seconds }: { cue: Cue; seconds: number }) {
     setWords(assetId, [...words.filter((w) => !gone.has(w)), ...replacement].sort((a, b) => a.startUs - b.startUs))
   }
   return (
+    <>
     <div className="line cue">
       <button className="clock" title="Go to this caption" onClick={() => program.player?.seek(cue.startFrame)}>{seconds.toFixed(1)}</button>
       <input className="grow" aria-label={`Caption at ${seconds.toFixed(1)} seconds`} value={text} onChange={(e) => setText(e.target.value)} onBlur={() => write(text)}
         onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+      <button className="icon" aria-pressed={timing} title="Change when each word is said" onClick={() => setTiming(!timing)}><Clock size={12} /></button>
       <button className="icon" title="Remove this caption" onClick={() => write('')}><Trash2 size={12} /></button>
     </div>
+    {timing && <WordTiming cue={cue} />}
+    </>
   )
 }

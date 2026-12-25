@@ -1,6 +1,6 @@
 import { AudioSampleSink, type InputAudioTrack } from 'mediabunny'
 import {
-  clipEnd, clipGain, clipSpeed, clipVolumeKey, fromDecibels, framesToUs, hasSteadyGain, heardTracks, renderSound, SOUND_RATE,
+  clipEnd, clipGain, clipSpeed, clipVolumeKey, fromDecibels, framesToUs, hasSteadyGain, heardTracks, isWarped, renderSound, SOUND_RATE, sourceAt, sourceRange,
   type Clip, type Sequence, type Track,
 } from '@editor/core'
 import { openInput } from './decode.ts'
@@ -13,7 +13,7 @@ const DENOISE_SAMPLES = 1024
 const COMPRESSOR_SECONDS = 0.006
 
 const needsWorklet = (sequence: Sequence) => heardTracks(sequence).some((t) => t.processing?.denoise || t.duck)
-export const isHeard = (c: Clip) => (c.content ? c.content.type === 'sound' : clipSpeed(c) > 0)
+export const isHeard = (c: Clip) => (c.content ? c.content.type === 'sound' : clipSpeed(c) !== 0)
 
 interface Strip { input: GainNode; volume: GainNode; pan: StereoPannerNode; meter: AnalyserNode }
 
@@ -123,12 +123,12 @@ function speechKey(context: BaseAudioContext, speech: Speech, at: (seconds: numb
 
 /** Everything about the sound that needs playback to restart when it changes. */
 export const soundTiming = (sequence: Sequence) => heardTracks(sequence).map((t) => [t.id, t.processing, t.duck, t.clips.map((c) => [
-  c.assetId, c.content, c.startFrame, c.durationFrames, c.sourceInUs, c.speed, clipVolumeKey(c),
+  c.assetId, c.content, c.startFrame, c.durationFrames, c.sourceInUs, c.speed, c.curve, clipVolumeKey(c),
 ])])
 
 /** Connects a piece of a clip, following its volume and fades. `local` is in seconds from the start of the clip. */
 export function playPiece(context: BaseAudioContext, buffer: AudioBuffer, to: AudioNode, clip: Clip, sequence: Sequence, when: number, offset: number, length: number, local: number) {
-  const speed = clip.content ? 1 : clipSpeed(clip)
+  const speed = clip.content || isWarped(clip) ? 1 : clipSpeed(clip)
   const node = new AudioBufferSourceNode(context, { buffer, playbackRate: speed })
   const heard = length / speed
   if (hasSteadyGain(clip) && (clip.volume ?? 1) === 1) node.connect(to)
@@ -198,6 +198,38 @@ export async function decodeStretch(track: InputAudioTrack, from: number, until:
   return buffer
 }
 
+/** Decoded on both sides of a stretch: the first sound after opening a file is never quite right. */
+const MARGIN = 0.1
+
+/**
+ * The sound of a clip played backwards or at a changing speed, ready to be played at normal speed.
+ * `local` and `seconds` count from the start of the clip, in time on the timeline.
+ */
+export async function warpStretch(track: InputAudioTrack, clip: Clip, sequence: Sequence, local: number, seconds: number, canceled = () => false): Promise<AudioBuffer> {
+  const rate = sequence.fps.num / sequence.fps.den
+  const position = (s: number) => sourceAt(clip, s * rate, sequence.fps) / 1e6
+  const [a, b] = [position(local), position(local + seconds)]
+  const from = Math.min(a, b) - MARGIN
+  const source = await decodeStretch(track, from, Math.max(a, b) + MARGIN, canceled)
+  const { sampleRate, numberOfChannels } = source
+  const length = Math.max(1, Math.round(seconds * sampleRate))
+  const result = new AudioBuffer({ length, sampleRate, numberOfChannels })
+  // The speed changes slowly, so working out the exact place now and then is enough.
+  const STEP = 64
+  const places = Float64Array.from({ length: Math.ceil(length / STEP) + 1 }, (_, i) => (position(local + (i * STEP) / sampleRate) - from) * sampleRate)
+  for (let c = 0; c < numberOfChannels; c++) {
+    const input = source.getChannelData(c)
+    const output = result.getChannelData(c)
+    for (let i = 0; i < length; i++) {
+      const k = Math.floor(i / STEP)
+      const at = places[k]! + ((places[k + 1]! - places[k]!) * (i % STEP)) / STEP
+      const n = Math.floor(at)
+      output[i] = (input[n] ?? 0) * (1 - (at - n)) + (input[n + 1] ?? 0) * (at - n)
+    }
+  }
+  return result
+}
+
 export const MIX_CHUNK_SECONDS = 20
 /** Filters and duckers need a moment to settle before the part that is kept. */
 const WARM_UP = 1
@@ -248,6 +280,10 @@ export class MixRenderer {
       }
       const source = await this.#track(clip.assetId)
       if (!source) return
+      if (isWarped(clip)) {
+        playPiece(context, await warpStretch(source, clip, sequence, local, length, () => this.canceled), mix.input(track.id), clip, sequence, when, 0, length, local)
+        return
+      }
       const speed = clipSpeed(clip)
       const from = clip.sourceInUs / 1e6 + local * speed
       const buffer = await decodeStretch(source, from, from + length * speed, () => this.canceled)
@@ -284,8 +320,8 @@ export async function clipPeak(clip: Clip, sequence: Sequence, file: File | null
     using input = openInput(file!)
     const track = await input.getPrimaryAudioTrack()
     if (!track) return 0
-    const start = clip.sourceInUs / 1e6
-    buffer = await decodeStretch(track, start, start + Math.min(600, (framesToUs(clip.durationFrames, sequence.fps) / 1e6) * clipSpeed(clip)))
+    const [start, end] = sourceRange(clip, sequence.fps).map((us) => us / 1e6) as [number, number]
+    buffer = await decodeStretch(track, start, Math.min(end, start + 600))
   }
   let peak = 0
   for (let c = 0; c < buffer.numberOfChannels; c++) {

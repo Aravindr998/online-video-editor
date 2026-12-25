@@ -1,7 +1,8 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import react from '@vitejs/plugin-react'
 import { createHash } from 'node:crypto'
-import { defineConfig, type Plugin } from 'vite'
+import { defineConfig, loadEnv, type Plugin } from 'vite'
 
 // Serve the hosting headers from `npm run preview` too, so CSP problems show up before deploying.
 const rules = readFileSync(new URL('./public/_headers', import.meta.url), 'utf8').replaceAll('\r', '').split('\n\n')[0]!
@@ -22,8 +23,31 @@ const serviceWorker: Plugin = {
   },
 }
 
+/**
+ * Offers the sounds of a folder on this computer to the development server, so they need no adding by hand.
+ * Set LOCAL_SOUNDS in `.env.local`. Only `npm run dev` has this: such sounds may not be passed on, so they must never be built.
+ */
+const localSounds: Plugin = {
+  name: 'local-sounds',
+  apply: 'serve',
+  configureServer(server) {
+    const folder = loadEnv('development', import.meta.dirname, 'LOCAL_').LOCAL_SOUNDS
+    server.middlewares.use('/local-sounds/', (request, response) => {
+      const name = decodeURIComponent((request.url ?? '/').slice(1).split('?')[0]!)
+      try {
+        const files = folder ? readdirSync(folder, { withFileTypes: true }).filter((f) => f.isFile()).map((f) => f.name) : []
+        if (!name) {
+          response.setHeader('Content-Type', 'application/json')
+          response.end(JSON.stringify(files.map((f) => { const { size, mtimeMs } = statSync(join(folder!, f)); return { name: f, size, changed: mtimeMs } })))
+        } else if (files.includes(name)) response.end(readFileSync(join(folder!, name)))
+        else { response.statusCode = 404; response.end() }
+      } catch { response.statusCode = 500; response.end() }
+    })
+  },
+}
+
 export default defineConfig({
-  plugins: [react(), serviceWorker],
+  plugins: [react(), serviceWorker, localSounds],
   worker: { format: 'es' },
   // The default WebGPU build of the speech runtime is over the host's 25 MiB limit per file. This one isn't.
   resolve: { alias: { 'onnxruntime-web/webgpu': 'onnxruntime-web/jspi' } },

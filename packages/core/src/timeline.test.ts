@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
-  allClips, applyShortsLayout, clipEnd, closeGaps, createSequence, deleteClips, moveClips, planSources, setLinked,
-  splitClips, trimClip, toggleTrack, type Asset, type Sequence,
+  allClips, applyShortsLayout, clipEnd, closeGaps, createSequence, deleteClips, describeMotion, moveClips, planSources, removeRange, setLinked,
+  splitClips, trimClip, toggleTrack, uncutRange, updateTrack, type Asset, type Sequence,
 } from './index.ts'
 
 const asset: Asset = {
@@ -120,6 +120,71 @@ describe('move', () => {
   })
 })
 
+describe('trim to a cut', () => {
+  it('finds the cuts around a frame, and nothing at a cut', () => {
+    expect(uncutRange(three, 250)).toEqual({ from: 200, to: 400 })
+    expect(uncutRange(three, 200)).toBeNull()
+    expect(uncutRange(three, 0)).toBeNull()
+    expect(uncutRange(deleteClips(three, [at(three, 0, 1).id], false), 250)).toBeNull()
+  })
+  it('removes up to the next cut, or back to the previous one', () => {
+    const after = check(removeRange(three, 250, 400))
+    expect(shape(after)).toEqual(every([[0, 200], [200, 250], [250, 450]]))
+    const back = check(removeRange(three, 200, 250))
+    expect(shape(back)).toEqual(every([[0, 200], [200, 350], [350, 550]]))
+    expect(at(back, 0, 1).id).toBe(at(three, 0, 1).id)
+    expect(at(back, 0, 1).sourceInUs - at(three, 0, 1).sourceInUs).toBeCloseTo((50 * 1001e6) / 60000, -1)
+  })
+  it('cuts the middle out of a longer clip on another track', () => {
+    const audio = at(whole, 2, 0).id
+    const loose = splitClips(setLinked(whole, [audio], false), 200)
+    const joined = { ...loose, tracks: loose.tracks.map((t, i) => (i === 2 ? whole.tracks[2]! : t)) }
+    const cut = check(removeRange(joined, 200, 260))
+    expect(shape(cut)[2]).toEqual([[0, 200], [200, 540]])
+    expect(at(cut, 2, 0).linkId).not.toBe(at(cut, 2, 1).linkId)
+  })
+  it('leaves locked tracks alone, and then keeps the space', () => {
+    const locked = updateTrack(three, three.tracks[2]!.id, { locked: true })
+    const cut = check(removeRange(locked, 250, 400))
+    expect(shape(cut)[2]).toEqual([[0, 200], [200, 400], [400, 600]])
+    expect(shape(cut)[0]).toEqual([[0, 200], [200, 250], [400, 600]])
+  })
+})
+
+describe('motion of an edit', () => {
+  const gone = (m: ReturnType<typeof describeMotion>) => m.removed.filter((r) => r.trackId === three.tracks[0]!.id).map((r) => [r.clip.startFrame, clipEnd(r.clip)])
+  it('shows nothing for a split, or for undoing one', () => {
+    for (const [a, b] of [[whole, three], [three, whole]] as const) {
+      const m = describeMotion(a, b)
+      expect(m.removed).toEqual([])
+      for (const c of allClips(b)) expect(m.moves.get(c.id)).toEqual({ from: c.startFrame, newStart: 0, newEnd: 0 })
+    }
+  })
+  it('a deleted clip is gone and the next one slides', () => {
+    const cut = deleteClips(three, [at(three, 0, 1).id], true)
+    const m = describeMotion(three, cut)
+    expect(gone(m)).toEqual([[200, 400]])
+    expect(m.moves.get(at(cut, 0, 1).id)).toEqual({ from: 400, newStart: 0, newEnd: 0 })
+    const back = describeMotion(cut, three)
+    expect(back.removed).toEqual([])
+    expect(back.moves.has(at(three, 0, 1).id)).toBe(false)
+  })
+  it('a trimmed part is gone and the rest slides, and undo brings it back', () => {
+    const end = removeRange(three, 250, 400)
+    expect(gone(describeMotion(three, end))).toEqual([[250, 400]])
+    expect(describeMotion(end, three).moves.get(at(three, 0, 1).id)).toEqual({ from: 200, newStart: 0, newEnd: 150 })
+    const start = removeRange(three, 200, 250)
+    const m = describeMotion(three, start)
+    expect(gone(m)).toEqual([[200, 250]])
+    expect(m.moves.get(at(start, 0, 1).id)).toEqual({ from: 250, newStart: 0, newEnd: 0 })
+    expect(describeMotion(start, three).moves.get(at(three, 0, 1).id)).toEqual({ from: 150, newStart: 50, newEnd: 0 })
+  })
+  it('follows a cut and a delete made at once', () => {
+    const m = describeMotion(whole, removeRange(whole, 100, 300))
+    expect(gone(m)).toEqual([[100, 300]])
+  })
+})
+
 it('stays valid through random edits', () => {
   let seed = 7
   const random = (n: number) => (seed = (seed * 48271) % 2147483647) % n
@@ -129,7 +194,7 @@ it('stays valid through random edits', () => {
     const id = clips[random(clips.length || 1)]?.id
     const d = random(400) - 200
     const ripple = !random(2)
-    switch (random(id ? 7 : 1)) {
+    switch (random(id ? 8 : 1)) {
       case 0: if (!id || clips.length > 60) s = whole; else s = splitClips(s, random(s.durationFrames), ripple ? [id] : []); break
       case 1: s = trimClip(s, assets, id!, 'start', d, ripple); break
       case 2: s = trimClip(s, assets, id!, 'end', d, ripple); break
@@ -137,6 +202,11 @@ it('stays valid through random edits', () => {
       case 4: if (!random(3)) s = deleteClips(s, [id!], ripple); break
       case 5: s = setLinked(s, [id!], false); break
       case 6: s = closeGaps(s); break
+      case 7: {
+        const range = uncutRange(s, random(s.durationFrames))
+        if (range && allClips(s).length > 3) s = removeRange(s, range.from + (ripple ? random(range.to - range.from) : 0), range.to)
+        break
+      }
     }
     check(s)
   }

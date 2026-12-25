@@ -1,4 +1,4 @@
-import type { Clip, Ease, Keyframe, KeyProp } from './model.ts'
+import type { Bezier, Clip, Ease, Keyframe, KeyProp } from './model.ts'
 
 const outBounce = (t: number) => {
   if (t < 1 / 2.75) return 7.5625 * t * t
@@ -7,7 +7,25 @@ const outBounce = (t: number) => {
   return 7.5625 * (t -= 2.625 / 2.75) * t + 0.984375
 }
 
-export function ease(kind: Ease, t: number): number {
+/** Handles that draw the simple eases, for changing them by hand. The others have no such shape. */
+export const EASE_CURVES: Partial<Record<Ease, Bezier>> = {
+  linear: [1 / 3, 1 / 3, 2 / 3, 2 / 3], in: [0.32, 0, 0.67, 0], out: [0.33, 1, 0.68, 1], inOut: [0.65, 0, 0.35, 1],
+}
+
+/** Progress along a curve from 0,0 to 1,1 at a time. */
+export function bezier([x1, y1, x2, y2]: Bezier, t: number): number {
+  const at = (a: number, b: number, u: number) => 3 * (1 - u) ** 2 * u * a + 3 * (1 - u) * u * u * b + u ** 3
+  // Time only ever moves forward along the curve, so halving the range always finds the place.
+  let [low, high] = [0, 1]
+  for (let i = 0; i < 24; i++) {
+    const middle = (low + high) / 2
+    if (at(x1, x2, middle) < t) low = middle
+    else high = middle
+  }
+  return at(y1, y2, (low + high) / 2)
+}
+
+export function ease(kind: Ease, t: number, curve?: Bezier): number {
   if (t <= 0) return 0
   if (t >= 1) return 1
   switch (kind) {
@@ -17,6 +35,7 @@ export function ease(kind: Ease, t: number): number {
     case 'inOut': return t < 0.5 ? 4 * t ** 3 : 1 - (-2 * t + 2) ** 3 / 2
     case 'hold': return 0
     case 'bounce': return outBounce(t)
+    case 'bezier': return bezier(curve ?? EASE_CURVES.inOut!, t)
     case 'elastic': return 2 ** (-10 * t) * Math.sin((t * 10 - 0.75) * ((2 * Math.PI) / 3)) + 1
   }
 }
@@ -31,14 +50,14 @@ export function keyed(clip: Clip, prop: KeyProp, local: number, fallback: number
   const next = keys.findIndex((k) => k.frame > local)
   if (next < 0) return keys.at(-1)!.value
   const [a, b] = [keys[next - 1]!, keys[next]!]
-  return mix(a.value, b.value, ease(a.ease, (local - a.frame) / (b.frame - a.frame)))
+  return mix(a.value, b.value, ease(a.ease, (local - a.frame) / (b.frame - a.frame), a.curve))
 }
 
 /** Adds, replaces or (with a null value) removes the keyframe at a frame of the clip. */
 export function setKey(clip: Clip, prop: KeyProp, frame: number, value: number | null, how: Ease = 'inOut'): Clip {
   const old = clip.keys?.[prop] ?? []
   const next: Keyframe[] = old.filter((k) => k.frame !== frame)
-  if (value !== null) next.push({ frame, value, ease: old.find((k) => k.frame === frame)?.ease ?? how })
+  if (value !== null) next.push({ ease: how, ...old.find((k) => k.frame === frame), frame, value })
   const keys = { ...clip.keys }
   if (next.length) keys[prop] = next.sort((a, b) => a.frame - b.frame)
   else delete keys[prop]

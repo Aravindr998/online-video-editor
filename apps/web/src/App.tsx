@@ -3,11 +3,14 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { sequenceAssetId, sequenceAssetIds } from '@editor/core'
 import { onKeyDown } from './commands.ts'
 import { chooseDestination, chooseFolder, clearOldExports } from './engine/exportShort.ts'
-import { pickVideo } from './engine/media.ts'
+import { loadCopies } from './engine/lightCopies.ts'
+import { pickVideo, type Picked } from './engine/media.ts'
 import { enqueue, isBusy, useQueue } from './exportQueue.ts'
-import { importRecording, reconnect, saveNow } from './project.ts'
+import { addFiles, dropItem, importRecording, reconnect, saveNow } from './project.ts'
 import useStore, { useActiveSequence } from './store.ts'
+import { useTasks } from './tasks.ts'
 import { applyUpdate, hasUpdate, onUpdate } from './updates.ts'
+import { ContextMenu } from './ui/ContextMenu.tsx'
 import { CropEditor } from './ui/CropEditor.tsx'
 import { DiagnosticsDialog, OutputDialog, ShortcutsDialog } from './ui/Dialogs.tsx'
 import { Inspector } from './ui/Inspector.tsx'
@@ -16,6 +19,8 @@ import { ProjectBar } from './ui/ProjectBar.tsx'
 import { QueueStatus } from './ui/QueuePanel.tsx'
 import { Sidebar } from './ui/Sidebar.tsx'
 import { SourceMonitor } from './ui/SourceMonitor.tsx'
+import { Splitter, usePanelWidths } from './ui/Splitter.tsx'
+import { StatusBar } from './ui/StatusBar.tsx'
 import { Timeline } from './ui/Timeline.tsx'
 
 type Status = { kind: 'error' | 'info'; text: string } | null
@@ -42,7 +47,11 @@ export function App({ notice }: { notice: string | null }) {
   const connected = !!sequence && isReady(sequence)
   const fail = (error: unknown) => setStatus({ kind: 'error', text: error instanceof Error ? error.message : String(error) })
 
-  useEffect(() => { clearOldExports().catch(() => {}) }, [])
+  const panels = usePanelWidths()
+  useEffect(() => {
+    clearOldExports().catch(() => {})
+    loadCopies(Object.keys(useStore.getState().assets)).catch(() => {})
+  }, [])
 
   useEffect(() => {
     window.addEventListener('keydown', onKeyDown)
@@ -68,12 +77,13 @@ export function App({ notice }: { notice: string | null }) {
   }, [])
 
   const unsaved = useStore((s) => s.saveState === 'saving' || s.saveState === 'error')
+  const working = useTasks((s) => s.tasks.length > 0)
   useEffect(() => {
-    if (!unsaved && !exporting) return
+    if (!unsaved && !exporting && !working) return
     const warn = (e: BeforeUnloadEvent) => e.preventDefault()
     window.addEventListener('beforeunload', warn)
     return () => window.removeEventListener('beforeunload', warn)
-  }, [unsaved, exporting])
+  }, [unsaved, exporting, working])
 
   const onImport = async () => {
     try {
@@ -82,6 +92,15 @@ export function App({ notice }: { notice: string | null }) {
       setImporting(true)
       setStatus(null)
       await importRecording(picked)
+    } catch (error) { fail(error) } finally { setImporting(false) }
+  }
+
+  const onDropFiles = async (files: Promise<Picked>[], frame: number | null) => {
+    try {
+      setImporting(true)
+      setStatus(null)
+      const text = await addFiles(await Promise.all(files), frame)
+      if (text) setStatus({ kind: 'info', text })
     } catch (error) { fail(error) } finally { setImporting(false) }
   }
 
@@ -112,7 +131,7 @@ export function App({ notice }: { notice: string | null }) {
   }
 
   return (
-    <div className={`app ${selected && inspecting ? 'inspecting' : ''}`}>
+    <div className={`app ${selected && inspecting ? 'inspecting' : ''}`} style={panels.style}>
       <nav>
         <b>Shorts Editor</b>
         <ProjectBar disabled={exporting || importing} onError={fail} />
@@ -139,7 +158,11 @@ export function App({ notice }: { notice: string | null }) {
         <div className="slot"><ProgramMonitor onReconnect={onReconnect} /></div>
       </main>
       {selected && inspecting && <Inspector onClose={() => setInspecting(false)} onError={fail} />}
-      <Timeline connected={connected} />
+      <Timeline connected={connected} importing={importing} onDropFiles={onDropFiles} onDropItem={(id, frame) => { setStatus(null); dropItem(id, frame).catch(fail) }} />
+      <StatusBar />
+      <Splitter side="left" width={panels.widths.left} onChange={panels.set} />
+      {selected && inspecting && <Splitter side="right" width={panels.widths.right} onChange={panels.set} />}
+      <ContextMenu />
       {selected && !inspecting && <button className="reopen" onClick={() => setInspecting(true)}>Inspector</button>}
       {dialog === 'output' && <OutputDialog onClose={() => setDialog(null)} />}
       {dialog === 'shortcuts' && <ShortcutsDialog onClose={() => setDialog(null)} />}

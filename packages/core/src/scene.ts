@@ -1,10 +1,13 @@
-import type { Asset, Blend, CaptionMode, ChromaKey, Clip, ColorSettings, Cover, Look, Rect, Sequence, TextAnimation, TextStyle } from './model.ts'
+import type { Asset, Background, Blend, CaptionMode, ChromaKey, Clip, ColorSettings, Cover, Look, Rect, Sequence, TextAnimation, TextStyle } from './model.ts'
 import { clipPixels, coverCrop, visibleSource } from './framing.ts'
 import { ease, keyed, mix } from './anim.ts'
 import { effectsAt, layoutAt, noFx, type LayerFx, type Pass } from './effects.ts'
 import { getLayout, type Placement } from './layouts.ts'
+import { backdropFrame, type BackdropFrame } from './backdrops.ts'
 import { FULL } from './edit.ts'
 import type { Cue, CaptionPlan } from './captions.ts'
+import { expandCompounds } from './compound.ts'
+import { maskOutline } from './mask.ts'
 import type { SourcePlan } from './timeline.ts'
 
 export interface TextBlock {
@@ -35,6 +38,8 @@ export interface Layer {
   border?: number
   borderColor?: string
   shadow?: number
+  /** Canvas pixels over which the left, top, right and bottom edges fade out. */
+  fade?: [number, number, number, number]
   flip?: boolean
   blend?: Blend
   color?: ColorSettings
@@ -43,17 +48,21 @@ export interface Layer {
   cover?: Cover
   /** 0–1. */
   blur?: number
+  /** Only the inside shows. Corners are x and y in turn, 0–1 of the box, and the soft edge is in canvas pixels. */
+  mask?: { outline: number[]; feather: number; invert: boolean }
 }
 
 export interface Scene {
   width: number
   height: number
   layers: Layer[]
-  /** Applied to everything in `layers`, in order. */
+  /** In order. Each changes the layers up to its `after`. */
   passes: Pass[]
   /** Drawn after the passes, so shakes and glitches never make text unreadable. */
   overlays: Layer[]
   background?: string
+  /** Drawn first, over all of the canvas. */
+  backdrop?: BackdropFrame
 }
 
 const lerpRect = (a: Rect, b: Rect, t: number): Rect =>
@@ -73,14 +82,28 @@ function placed(clip: Clip, change: ReturnType<typeof layoutAt>): { region: Rect
   const from = state(change.from, own.region)
   const to = state(change.to, from.region)
   const { t } = change
-  const n = (key: 'radius' | 'border' | 'shadow' | 'rotation', base = 0) => mix(from.look[key] ?? base, to.look[key] ?? base, t)
+  const n = (key: 'radius' | 'border' | 'shadow' | 'rotation' | 'fade', base = 0) => mix(from.look[key] ?? base, to.look[key] ?? base, t)
   const opacity = Math.min(1, Math.max(0, mix(from.look.opacity ?? 1, to.look.opacity ?? 1, t)))
   const [a, b] = [from.look.opacity === 0 ? to.region : from.region, to.region]
   return {
     region: lerpRect(a, b, t),
-    look: { ...to.look, radius: Math.max(0, n('radius')), border: Math.max(0, n('border')), shadow: Math.max(0, n('shadow')), rotation: n('rotation'), opacity,
+    look: { ...to.look, radius: Math.max(0, n('radius')), border: Math.max(0, n('border')), shadow: Math.max(0, n('shadow')), fade: Math.max(0, n('fade')), rotation: n('rotation'), opacity,
       borderColor: to.look.borderColor ?? from.look.borderColor },
   }
+}
+
+/** What lies behind everything. A layout with its own background brings it along, until the layout has gone again. */
+function backgroundAt(sequence: Sequence, change: ReturnType<typeof layoutAt>): Background | undefined {
+  const of = (id: string | null | undefined) => (id ? getLayout(id).background : undefined)
+  return of(change?.to) ?? sequence.background ?? of(change?.from)
+}
+
+/** Edges on the edge of the canvas stay sharp. `region` decides, so a shake can't switch a fade on or off. */
+function fadedEdges(fade: number | undefined, region: Rect, box: Rect): Layer['fade'] {
+  if (!fade) return undefined
+  const size = Math.min(fade * box.h, box.w / 2, box.h / 2)
+  const near = 0.001
+  return [region.x > near ? size : 0, region.y > near ? size : 0, region.x + region.w < 1 - near ? size : 0, region.y + region.h < 1 - near ? size : 0]
 }
 
 /** Drops settings that change nothing, so a plain clip stays a plain layer. */
@@ -97,15 +120,35 @@ function tidy(layer: Layer): Layer {
 /** Moves, scales and rotates a box by keyframes and effects. */
 function transformed(dst: Rect, clip: Clip, local: number, look: Look, sequence: Sequence, f: LayerFx) {
   const scale = keyed(clip, 'scale', local, look.scale ?? 1)
-  const w = dst.w * scale * f.scaleX
-  const h = dst.h * scale * f.scaleY
-  const cx = dst.x + dst.w / 2 + keyed(clip, 'x', local, 0) * sequence.width + f.moveX * dst.w
-  const cy = dst.y + dst.h / 2 + keyed(clip, 'y', local, 0) * sequence.height + f.moveY * dst.h
-  return {
-    box: { x: cx - w / 2, y: cy - h / 2, w, h }, scale,
-    rotation: keyed(clip, 'rotation', local, look.rotation ?? 0) + f.rotate,
-    opacity: keyed(clip, 'opacity', local, look.opacity ?? 1),
+  const rotation = keyed(clip, 'rotation', local, look.rotation ?? 0) + f.rotate
+  // The size of text follows from its words, so it has no box to stretch or to hold at a corner.
+  const free = clip.content?.type !== 'text'
+  const sx = scale * f.scaleX * (free ? keyed(clip, 'scaleX', local, look.scaleX ?? 1) : 1)
+  const sy = scale * f.scaleY * (free ? keyed(clip, 'scaleY', local, look.scaleY ?? 1) : 1)
+  const w = dst.w * sx
+  const h = dst.h * sy
+  let cx = dst.x + dst.w / 2 + keyed(clip, 'x', local, 0) * sequence.width + f.moveX * dst.w
+  let cy = dst.y + dst.h / 2 + keyed(clip, 'y', local, 0) * sequence.height + f.moveY * dst.h
+  if (free && look.anchor) {
+    // From the middle to the anchor, before and after scaling and turning. The anchor itself must not move.
+    const [ax, ay] = [(look.anchor.x - 0.5) * dst.w, (look.anchor.y - 0.5) * dst.h]
+    const angle = (rotation * Math.PI) / 180
+    const [cos, sin] = [Math.cos(angle), Math.sin(angle)]
+    cx += ax - (ax * sx * cos - ay * sy * sin)
+    cy += ay - (ax * sx * sin + ay * sy * cos)
   }
+  return { box: { x: cx - w / 2, y: cy - h / 2, w, h }, scale, rotation, opacity: keyed(clip, 'opacity', local, look.opacity ?? 1) }
+}
+
+/** Where a clip's box is drawn at a frame, in canvas pixels, without effects and layout changes. For handles on the picture. */
+export function shownBox(clip: Clip, sequence: Sequence, frame: number): { box: Rect; rotation: number } {
+  const { box, rotation } = transformed(clipPixels(clip, sequence), clip, frame - clip.startFrame, clip.look ?? {}, sequence, noFx())
+  return { box, rotation }
+}
+
+function layerMask(clip: Clip, box: Rect): Layer['mask'] {
+  const outline = clip.mask ? maskOutline(clip.mask) : []
+  return outline.length ? { outline, feather: clip.mask!.feather * Math.min(box.w, box.h), invert: !!clip.mask!.invert } : undefined
 }
 
 /** The camera inside a box: zooms around the centre and pans, staying inside `limit`. */
@@ -158,15 +201,17 @@ function captionLayer(cue: Cue, plan: CaptionPlan, sequence: Sequence, frame: nu
 }
 
 /** What to draw at a frame. Preview and export both go through here. */
-export function evaluateFrame(sequence: Sequence, assets: Record<string, Asset>, frame: number, plan: SourcePlan): Scene {
+export function evaluateFrame(whole: Sequence, assets: Record<string, Asset>, frame: number, plan: SourcePlan): Scene {
+  const sequence = expandCompounds(whole)
   const { width, height } = sequence
   const fps = sequence.fps.num / sequence.fps.den
   const layers: Layer[] = []
   const overlays: Layer[] = []
   const change = layoutAt(sequence, frame)
+  const background = backgroundAt(sequence, change)
   const fx = effectsAt(sequence, frame)
   const none = noFx()
-  const areas: Partial<Record<'facecam' | 'gameplay', Rect>> = {}
+  const areas: Partial<Record<'facecam' | 'gameplay', Pick<Pass, 'area' | 'radius' | 'after'>>> = {}
 
   for (const track of sequence.tracks) {
     if (track.disabled || (track.kind !== 'video' && track.kind !== 'overlay')) continue
@@ -181,7 +226,7 @@ export function evaluateFrame(sequence: Sequence, assets: Record<string, Asset>,
         if (content?.type === 'image') {
           overlays.push(tidy({
             source: `image:${content.itemId}`, src: FULL, dst: box, ...shared, time: local / fps, flip: look.flip,
-            radius: (look.radius ?? 0) * Math.min(box.w, box.h), border: look.border, borderColor: look.borderColor,
+            radius: (look.radius ?? 0) * Math.min(box.w, box.h), border: look.border, borderColor: look.borderColor, mask: layerMask(original, box),
           }))
         }
         if (content?.type === 'text' && content.text.trim()) {
@@ -212,29 +257,37 @@ export function evaluateFrame(sequence: Sequence, assets: Record<string, Asset>,
       const { box, rotation, opacity } = transformed(clipPixels(clip, sequence), clip, local, look, sequence, f)
       const src = visibleSource(clip, asset, sequence)
       const main = original.role !== 'facecam' && original.role !== 'broll'
-      if (sequence.background?.type === 'blur' && main && !layers.length) {
+      if (background?.type === 'blur' && main && !layers.length) {
         layers.push({ source: run.id, src: coverCrop(original.crop, asset.width / asset.height, width / height), dst: { x: 0, y: 0, w: width, h: height }, blur: 1 })
       }
-      if (original.role !== 'broll') areas[original.role === 'facecam' ? 'facecam' : 'gameplay'] = box
       if (opacity <= 0 || box.w < 0.5 || box.h < 0.5) continue
       layers.push(tidy({
         source: run.id, src: camera(src, f, original.role === 'facecam' ? original.crop : FULL), dst: box, opacity, rotation,
-        radius: (look.radius ?? 0) * Math.min(box.w, box.h), border: look.border, borderColor: look.borderColor, shadow: look.shadow,
+        radius: (look.radius ?? 0) * Math.min(box.w, box.h), border: look.border, borderColor: look.borderColor, shadow: look.shadow, fade: fadedEdges(look.fade, region, box),
         flip: look.flip, blend: look.blend === 'normal' ? undefined : look.blend,
-        color: colored(original.color, f), lutId: original.lutId, key: original.key, cover: original.cover,
+        color: colored(original.color, f), lutId: original.lutId, key: original.key, cover: original.cover, mask: layerMask(original, box),
       }))
+      if (original.role !== 'broll') {
+        areas[original.role === 'facecam' ? 'facecam' : 'gameplay'] = { area: box, radius: (look.radius ?? 0) * Math.min(box.w, box.h), after: layers.length }
+      }
     }
   }
 
   const passes: Pass[] = []
   for (const role of ['gameplay', 'facecam'] as const) {
-    if (fx.passes[role] && areas[role]) passes.push({ ...fx.passes[role], area: areas[role] })
+    if (fx.passes[role] && areas[role]) passes.push({ ...fx.passes[role], ...areas[role] })
   }
-  if (fx.passes.all) passes.push({ ...fx.passes.all, area: { x: 0, y: 0, w: width, h: height } })
+  // Back to front, so an effect on the gameplay never touches a facecam floating over it.
+  passes.sort((a, b) => a.after - b.after)
+  if (fx.passes.all) passes.push({ ...fx.passes.all, area: { x: 0, y: 0, w: width, h: height }, after: layers.length })
   const captions = plan.captions
   if (captions && !captions.settings.hidden) {
     const cue = captions.cues.find((c) => c.startFrame <= frame && frame < c.endFrame)
     if (cue) overlays.unshift(captionLayer(cue, captions, sequence, frame, fps))
   }
-  return { width, height, layers, passes, overlays, ...(sequence.background?.type === 'color' && { background: sequence.background.color }) }
+  return {
+    width, height, layers, passes, overlays,
+    ...(background?.type === 'color' && { background: background.color }),
+    ...(background?.type === 'animated' && { backdrop: backdropFrame(background, frame, sequence.fps) }),
+  }
 }

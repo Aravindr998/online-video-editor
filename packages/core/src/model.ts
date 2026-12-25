@@ -36,10 +36,12 @@ export interface Framing { x: number; y: number; zoom: number }
 /** Which layer of the layout a clip belongs to. 'broll' is extra footage laid over the rest. */
 export type ClipRole = 'gameplay' | 'facecam' | 'broll' | 'none'
 
-export type Ease = 'linear' | 'in' | 'out' | 'inOut' | 'hold' | 'bounce' | 'elastic'
+export type Ease = 'linear' | 'in' | 'out' | 'inOut' | 'hold' | 'bounce' | 'elastic' | 'bezier'
+/** Two handles, x1 y1 x2 y2, as in CSS: across is time and must stay within 0–1, up is progress. */
+export type Bezier = [number, number, number, number]
 /** `frame` counts from the start of the clip. `ease` shapes the way to the next keyframe. */
-export interface Keyframe { frame: number; value: number; ease: Ease }
-export type KeyProp = 'x' | 'y' | 'scale' | 'rotation' | 'opacity' | 'zoom' | 'focusX' | 'focusY' | 'volume' | 'intensity'
+export interface Keyframe { frame: number; value: number; ease: Ease; /** For the ease `bezier`. */ curve?: Bezier }
+export type KeyProp = 'x' | 'y' | 'scale' | 'scaleX' | 'scaleY' | 'rotation' | 'opacity' | 'zoom' | 'focusX' | 'focusY' | 'volume' | 'intensity'
 
 export type Blend = 'normal' | 'screen' | 'add' | 'multiply'
 export interface Look {
@@ -47,12 +49,19 @@ export interface Look {
   /** Degrees, clockwise. */
   rotation?: number
   scale?: number
+  /** Width and height on their own, on top of `scale`. Not for text. */
+  scaleX?: number
+  scaleY?: number
+  /** The point that stays put when scaling and turning, 0–1 of the box. Missing means its middle. Not for text. */
+  anchor?: { x: number; y: number }
   /** Corner radius as a fraction of the shorter side; 0.5 on a square is a circle. */
   radius?: number
   /** Canvas pixels. */
   border?: number
   borderColor?: string
   shadow?: number
+  /** Softens every edge that isn't on the edge of the canvas, over this share of the region's height. */
+  fade?: number
   flip?: boolean
   blend?: Blend
 }
@@ -65,6 +74,19 @@ export interface ColorSettings {
 export interface ChromaKey { color: string; similarity: number; smoothness: number }
 /** Hides part of the source, normally the webcam embedded in the gameplay. */
 export interface Cover { rect: Rect; mode: 'blur' | 'pixelate' | 'solid' }
+
+/** Shows only what is inside a drawn shape. Points are 0–1 of the clip's box, so the shape moves along with it. */
+export interface Mask {
+  points: { x: number; y: number }[]
+  /** Curved through the points instead of straight between them. */
+  smooth: boolean
+  /** Width of the soft edge, as a share of the box's shorter side. */
+  feather: number
+  /** Shows what is outside instead. */
+  invert?: boolean
+}
+/** Playing speed when the recording reaches a point. */
+export interface SpeedPoint { us: number; speed: number }
 
 export interface TextStyle {
   font: string
@@ -91,6 +113,8 @@ export type Content =
   | { type: 'sound'; soundId: string; durationUs: number }
   | { type: 'effect'; effect: string; target: EffectTarget; intensity: number; speed?: number; direction?: number }
   | { type: 'layout'; layout: string; transition: LayoutTransition; transitionFrames: number }
+  /** Other clips joined into one, on the tracks they came from. Their frames count from the start of the compound. */
+  | { type: 'compound'; name: string; durationUs: number; tracks: Track[] }
 
 export interface Clip {
   id: string
@@ -98,9 +122,13 @@ export interface Clip {
   assetId: string
   startFrame: number
   durationFrames: number
+  /** The moment of the recording at the first frame. Played backwards, the clip goes to earlier moments from here. */
   sourceInUs: number
   role: ClipRole
+  /** Clips with the same one are edited as one. */
   linkId: string | null
+  /** Clips with the same one are selected, moved, copied and deleted together, but cut and trimmed on their own. */
+  groupId?: string
   /** Part of the source frame to show, relative to the source. */
   crop: Rect
   /** Where it goes, relative to the canvas. The crop is scaled to cover it. */
@@ -108,8 +136,11 @@ export interface Clip {
   /** Gameplay position and zoom. Missing means centred at zoom 1. */
   framing?: Framing
   content?: Content
-  /** Playback rate of the footage. 0 holds one frame. Missing means 1. */
+  /** Playback rate of the footage. 0 holds one frame, below 0 plays backwards. Missing means 1. */
   speed?: number
+  /** Changing speed, on top of `speed`. Tied to the recording, so cuts leave it alone. */
+  curve?: SpeedPoint[]
+  mask?: Mask
   look?: Look
   color?: ColorSettings
   lutId?: string
@@ -178,6 +209,7 @@ export interface Word { text: string; startUs: number; endUs: number; /** Always
 
 export interface Marker { id: string; frame: number; name: string }
 export type Background = { type: 'blur' } | { type: 'color'; color: string }
+  | { type: 'animated'; /** An entry of BACKDROPS. */ style: string; colors: [string, string]; /** 1 is normal, 0 stands still. */ speed: number }
 
 export interface ExportSettings {
   format: 'mp4' | 'hevc' | 'av1' | 'webm'
@@ -212,6 +244,10 @@ export interface LibraryItem {
   id: string
   name: string
   kind: 'image' | 'sound' | 'font' | 'lut'
+  /** What kind of file it was, such as "PNG". */
+  format?: string
+  /** The user's sound collection it came from, such as a subscription. */
+  collection?: string
   durationUs?: number
   width?: number
   height?: number

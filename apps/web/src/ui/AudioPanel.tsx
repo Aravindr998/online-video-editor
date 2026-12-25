@@ -1,28 +1,17 @@
-import { Headphones, Play, Plus, Star, Upload, Volume2, VolumeX } from 'lucide-react'
+import { Headphones, Volume2, VolumeX } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import {
-  addSound, cutSourceRanges, findSilence, SOUNDS, spokenRanges, toDecibels, updateTrack, type Ducking, type Processing, type Sequence, type Track,
+  cutSourceRanges, findSilence, spokenRanges, toDecibels, updateTrack, type Ducking, type Processing, type Sequence, type Track,
 } from '@editor/core'
-import { loadSound } from '../engine/mix.ts'
 import { stretchLevels } from '../engine/speech.ts'
-import { addToLibrary, pickFiles } from '../project.ts'
 import useStore, { useActiveSequence } from '../store.ts'
+import { FreeSounds } from './FreeSounds.tsx'
 import { Check, percent, Section, Select, Slider } from './controls.tsx'
 import { program } from './ProgramMonitor.tsx'
-import { playhead } from './transport.tsx'
+import { SoundCollection } from './SoundCollection.tsx'
 
 const DUCK: Ducking = { trigger: 'original', threshold: -30, amount: 14, attack: 80, hold: 250, release: 400 }
 const VOICE: Processing = { highpass: true, denoise: 0.6, presence: 3, compressor: true }
-
-let heard: { context: AudioContext; node: AudioBufferSourceNode } | null = null
-async function listen(id: string) {
-  heard?.node.stop()
-  const context = heard?.context ?? new AudioContext()
-  const node = new AudioBufferSourceNode(context, { buffer: await loadSound(id) })
-  node.connect(context.destination)
-  node.start()
-  heard = { context, node }
-}
 
 /** Moves outside React: it changes on every screen refresh. */
 function Meter({ trackId }: { trackId?: string }) {
@@ -49,19 +38,10 @@ function Meter({ trackId }: { trackId?: string }) {
 
 export function AudioPanel({ onError }: { onError: (error: unknown) => void }) {
   const sequence = useActiveSequence()
-  const library = useStore((s) => s.library)
   const connected = useStore((s) => s.connected)
   const { edit } = useStore.getState()
-  const [search, setSearch] = useState('')
-  const [stars, setStars] = useState<string[]>(() => { try { return JSON.parse(localStorage.getItem('sound-stars') ?? '[]') } catch { return [] } })
   const [cutting, setCutting] = useState(false)
   if (!sequence) return <p className="dim">Open a Short to work on its sound.</p>
-  const sounds = [
-    ...library.filter((i) => i.kind === 'sound').map((i) => ({ id: i.id, name: i.name, group: 'Yours', us: i.durationUs! })),
-    ...SOUNDS.map((s) => ({ id: `builtin:${s.id}`, name: s.name, group: s.group, us: Math.round(s.seconds * 1e6) })),
-  ].filter((s) => `${s.name} ${s.group}`.toLowerCase().includes(search.toLowerCase())).sort((a, b) => Number(stars.includes(b.id)) - Number(stars.includes(a.id)))
-  const star = (id: string) => { const next = stars.includes(id) ? stars.filter((s) => s !== id) : [...stars, id]; setStars(next); localStorage.setItem('sound-stars', JSON.stringify(next)) }
-
   const cutSilence = async () => {
     setCutting(true)
     try {
@@ -86,19 +66,9 @@ export function AudioPanel({ onError }: { onError: (error: unknown) => void }) {
       <Section title="Tighten">
         <button className="wide" disabled={cutting || spokenRanges(sequence).some((r) => !connected[r.assetId])} title="Cuts pauses longer than half a second from every track. Undo brings them back." onClick={cutSilence}>{cutting ? 'Listening…' : 'Cut out silence'}</button>
       </Section>
-      <Section title="Sounds and music">
-        <div className="line">
-          <input className="grow" type="search" aria-label="Search sounds" placeholder="Search" value={search} onChange={(e) => setSearch(e.target.value)} />
-          <button title="Add sounds or music from this computer" onClick={async () => { try { for (const f of await pickFiles('audio/*', true)) await addToLibrary(f) } catch (error) { onError(error) } }}><Upload size={14} /> Add</button>
-        </div>
-        {sounds.map((s) => (
-          <div key={s.id} className="line">
-            <button className="icon" title={`Listen to ${s.name}`} onClick={() => listen(s.id).catch(onError)}><Play size={12} /></button>
-            <span className="grow">{s.name} <small>{s.group} · {(s.us / 1e6).toFixed(1)} s</small></span>
-            <button className="icon" title={stars.includes(s.id) ? 'Remove from favourites' : 'Keep at the top'} aria-pressed={stars.includes(s.id)} onClick={() => star(s.id)}><Star size={12} fill={stars.includes(s.id) ? 'currentColor' : 'none'} /></button>
-            <button className="icon" title={`Put ${s.name} at the playhead`} onClick={() => edit((q) => addSound(q, playhead.frame, s.id, Math.min(s.us, ((q.durationFrames - playhead.frame) * q.fps.den * 1e6) / q.fps.num)))}><Plus size={14} /></button>
-          </div>
-        ))}
+      <SoundCollection onError={onError} />
+      <Section title="Free sounds online">
+        <FreeSounds onError={onError} />
       </Section>
     </>
   )

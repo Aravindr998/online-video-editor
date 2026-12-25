@@ -1,6 +1,6 @@
 /*
  * Transcribes computer-made speech in real Chrome. Windows only (it uses the system voice), and the first step
- * downloads the speech model from huggingface.co. Usage: node tests/speech.ts [model number, from 0]
+ * downloads the speech model from huggingface.co. Usage: node tests/speech.ts [0-2], where 1 is the smallest (205 MB)
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'

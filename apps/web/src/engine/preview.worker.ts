@@ -3,12 +3,15 @@ import {
   evaluateFrame, planSources, runSeconds, type Asset, type CaptionPlan, type Sequence, type SourcePlan, type SourceRun,
 } from '@editor/core'
 import { Compositor } from '@editor/renderer'
-import { openInput, RunReader, type DecodedFrame } from './decode.ts'
+import { openInput, readRun, type DecodedFrame, type RunReader } from './decode.ts'
 import { loadVisuals } from './visuals.ts'
+
+/** A smaller file with part of a recording. Its time 0 is `fromUs` in the recording. */
+export interface LightCopy { key: string; file: File; fromUs: number; toUs: number }
 
 export type PreviewMessage =
   | { type: 'init'; canvas: OffscreenCanvas }
-  | { type: 'sequence'; sequence: Sequence; assets: Record<string, Asset>; files: Record<string, File>; captions: CaptionPlan | undefined }
+  | { type: 'sequence'; sequence: Sequence; assets: Record<string, Asset>; files: Record<string, File>; captions: CaptionPlan | undefined; copies: Record<string, LightCopy[]> }
   /** Draw with fewer pixels, and optionally without effects, text and colour. */
   | { type: 'view'; scale: number; plain: boolean }
   | { type: 'clear' }
@@ -42,12 +45,21 @@ let plain = false
 /** The frame on screen, to draw again when a font or image arrives. */
 let shown = 0
 const sinks = new Map<string, { input: Input; sink: Promise<VideoSampleSink> }>()
+let copies: Record<string, LightCopy[]> = {}
 /** Which timeline frame each run's texture holds. */
 const loaded = new Map<string, number>()
 
 const post = (event: PreviewEvent, transfer: Transferable[] = []) => self.postMessage(event, { transfer })
 const fail = (error: unknown) => post({ type: 'error', message: error instanceof Error ? error.message : String(error) })
 const runsAt = (frame: number) => plan.runs.filter((r) => r.startFrame <= frame && r.endFrame > frame)
+
+/** The file to read a run from, and where in the recording that file begins, in seconds. */
+function sourceFor(run: SourceRun) {
+  const ends = [runSeconds(run, run.startFrame, sequence!), runSeconds(run, run.endFrame - 1, sequence!)]
+  const [from, to] = [Math.min(...ends) * 1e6, Math.max(...ends) * 1e6]
+  const copy = copies[run.assetId]?.find((c) => c.fromUs <= from && c.toUs >= to)
+  return copy ? { sink: sinkFor(copy.key, copy.file), offset: copy.fromUs / 1e6 } : { sink: sinkFor(run.assetId), offset: 0 }
+}
 
 function sinkFor(assetId: string, file?: File) {
   let entry = sinks.get(assetId)
@@ -63,7 +75,7 @@ function sinkFor(assetId: string, file?: File) {
 function upload(run: SourceRun, frame: number, sample: VideoSample) {
   const image = sample.toVideoFrame()
   sample.close()
-  compositor.setSource(run.id, image)
+  compositor.setSource(run.id, image, assets[run.assetId])
   loaded.set(run.id, frame)
   const facecam = sequence!.tracks.flatMap((t) => t.clips).find((c) => c.role === 'facecam' && plan.runOfClip.get(c.id) === run)
   if (watching && facecam) post({ type: 'source', frame: image }, [image])
@@ -78,7 +90,7 @@ function draw(frame: number) {
 
 /** The footage in its layout and nothing else, for comparing before and after. */
 const withoutLook = (q: Sequence): Sequence => ({
-  ...q, tracks: q.tracks.filter((t) => t.kind === 'video').map((t) => ({ ...t, clips: t.clips.map(({ color: _, lutId: __, key: ___, cover: ____, keys: _____, ...c }) => c) })),
+  ...q, tracks: q.tracks.filter((t) => t.kind === 'video').map((t) => ({ ...t, clips: t.clips.map(({ color: _, lutId: __, key: ___, cover: ____, keys: _____, mask: ______, ...c }) => c) })),
 })
 
 // --- Paused: show the newest requested frame, skipping requests that were overtaken.
@@ -100,8 +112,10 @@ async function show(frame: number) {
       const usedSequence = sequence
       if (!usedSequence) break
       const missing = runsAt(target).filter((r) => loaded.get(r.id) !== target)
-      const samples = await Promise.all(missing.map(async (run) =>
-        (await sinkFor(run.assetId)).getSample(runSeconds(run, target, usedSequence))))
+      const samples = await Promise.all(missing.map(async (run) => {
+        const { sink, offset } = sourceFor(run)
+        return (await sink).getSample(Math.max(0, runSeconds(run, target, usedSequence) - offset))
+      }))
       if (plan !== usedPlan || playing) {
         samples.forEach((s) => s?.close())
         continue
@@ -131,9 +145,10 @@ class RunBuffer {
 
   async #fill(from: number, ready: () => void) {
     try {
-      const sink = await sinkFor(this.run.assetId)
+      const { sink, offset } = sourceFor(this.run)
+      const opened = await sink
       if (this.#closed) return
-      this.#reader = new RunReader(sink, this.run, sequence!, from)
+      this.#reader = readRun(opened, this.run, sequence!, from, 1, offset)
       while (!this.#closed) {
         const next = await this.#reader.next()
         if (!next) break
@@ -216,6 +231,9 @@ self.onmessage = async ({ data }: MessageEvent<PreviewMessage>) => {
         sequence = data.sequence
         assets = data.assets
         for (const [id, file] of Object.entries(data.files)) void sinkFor(id, file)
+        const keys = (all: Record<string, LightCopy[]>) => Object.values(all).flat().map((c) => c.key).join()
+        if (keys(copies) !== keys(data.copies)) loaded.clear() // Show it again from the other file.
+        copies = data.copies
         plan = { ...planSources(sequence), ...(data.captions && { captions: data.captions }) }
         // Everything already loaded is drawn at once; the rest appears when it is ready.
         void loadVisuals(compositor, sequence, plan).then((added) => {

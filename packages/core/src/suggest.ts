@@ -3,7 +3,7 @@ import type { Word } from './model.ts'
 /** Loudness of a recording: one value per `LEVEL_SECONDS`, 0–1. */
 export const LEVEL_SECONDS = 0.1
 
-export type Reason = 'loud' | 'chat' | 'keyword'
+export type Reason = 'loud' | 'chat' | 'keyword' | 'laughter' | 'picture'
 export interface Suggestion { inUs: number; outUs: number; peakUs: number; score: number; reasons: Reason[] }
 
 const median = (values: number[]) => values.sort((a, b) => a - b)[values.length >> 1] ?? 0
@@ -28,6 +28,10 @@ function standout(perSecond: number[], window: number, floor: number): number[] 
 
 export interface SuggestInput {
   levels: Float32Array
+  /** How sure we are of laughter in each second, 0–1. */
+  laughter?: ArrayLike<number>
+  /** How much the picture changed in each second, 0–1. */
+  changes?: ArrayLike<number>
   /** Messages, in microseconds from the start of the recording. */
   chat?: number[]
   words?: Word[]
@@ -40,7 +44,7 @@ export interface SuggestInput {
 }
 
 /** Moments worth checking, best first in time order. Suggestions only: nothing is cut. */
-export function suggestHighlights({ levels, chat, words, keywords, durationUs, count, before, after }: SuggestInput): Suggestion[] {
+export function suggestHighlights({ levels, laughter, changes, chat, words, keywords, durationUs, count, before, after }: SuggestInput): Suggestion[] {
   const seconds = Math.ceil(durationUs / 1e6)
   const perSecond = Array.from({ length: seconds }, (_, s) => {
     let sum = 0
@@ -58,7 +62,10 @@ export function suggestHighlights({ levels, chat, words, keywords, durationUs, c
   const wanted = (keywords ?? []).map((k) => k.trim().toLowerCase()).filter(Boolean)
   if (wanted.length) for (const w of words ?? []) if (wanted.some((k) => w.text.toLowerCase().includes(k))) said[Math.min(seconds - 1, Math.floor(w.startUs / 1e6))]! += 6
 
-  const score = loud.map((v, s) => Math.min(20, v) + Math.min(20, chatty[s] ?? 0) * 1.3 + said[s]!)
+  const laughs = Array.from({ length: seconds }, (_, s) => { const p = laughter?.[s] ?? 0; return p >= 0.3 ? p * 14 : 0 })
+  const picture = changes?.length ? standout(Array.from({ length: seconds }, (_, s) => changes[s] ?? 0), 120, 0.02) : []
+
+  const score = loud.map((v, s) => Math.min(20, v) + Math.min(20, chatty[s] ?? 0) * 1.3 + said[s]! + laughs[s]! + Math.min(12, picture[s] ?? 0) * 0.8)
   const order = score.map((_, s) => s).sort((a, b) => score[b]! - score[a]!)
   const chosen: Suggestion[] = []
   for (const s of order) {
@@ -69,7 +76,12 @@ export function suggestHighlights({ levels, chat, words, keywords, durationUs, c
     if (loud[s]! >= 3) reasons.push('loud')
     if ((chatty[s] ?? 0) >= 2) reasons.push('chat')
     if (said[s]) reasons.push('keyword')
-    if (!reasons.length) reasons.push(loud[s]! >= (chatty[s] ?? 0) ? 'loud' : 'chat')
+    if (laughs[s]) reasons.push('laughter')
+    if ((picture[s] ?? 0) >= 3) reasons.push('picture')
+    if (!reasons.length) {
+      const most = ([['loud', loud[s]!], ['chat', chatty[s] ?? 0], ['picture', picture[s] ?? 0]] as const).reduce((a, b) => (b[1] > a[1] ? b : a))
+      reasons.push(most[0])
+    }
     chosen.push({
       inUs: Math.round(Math.max(0, s - before) * 1e6), outUs: Math.round(Math.min(durationUs, (s + 1 + after) * 1e6)), peakUs, score: score[s]!, reasons,
     })

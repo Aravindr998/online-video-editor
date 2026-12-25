@@ -1,7 +1,7 @@
-import { planSources, speechSpans, type Asset, type CaptionPlan, type Sequence } from '@editor/core'
+import { expandCompounds, planSources, speechSpans, type Asset, type CaptionPlan, type Sequence } from '@editor/core'
 import { AudioPlayer } from './AudioPlayer.ts'
 import { soundTiming, type Speech } from './mix.ts'
-import type { PreviewEvent, PreviewMessage } from './preview.worker.ts'
+import type { LightCopy, PreviewEvent, PreviewMessage } from './preview.worker.ts'
 
 /** Everything that decides which footage and sound play when. Equal means only the look has changed. */
 const timing = (sequence: Sequence) => JSON.stringify([
@@ -68,7 +68,8 @@ export class ProgramPlayer {
   /** Lower quality for slow computers, or the plain footage for comparison. */
   setView(scale: number, plain: boolean) { this.#post({ type: 'view', scale, plain }) }
 
-  setSequence(sequence: Sequence, assets: Record<string, Asset>, files: Record<string, File>, captions?: CaptionPlan) {
+  setSequence(whole: Sequence, assets: Record<string, Asset>, files: Record<string, File>, captions?: CaptionPlan, copies: Record<string, LightCopy[]> = {}) {
+    const sequence = expandCompounds(whole)
     const isNew = sequence.id !== this.#sequence?.id
     const wasPlaying = this.#playing && !isNew
     const keepPlaying = wasPlaying && timing(sequence) === timing(this.#sequence!)
@@ -76,7 +77,7 @@ export class ProgramPlayer {
     this.#sequence = sequence
     this.#files = files
     this.#speech = captions ? speechSpans(captions.cues, sequence) : []
-    this.#post({ type: 'sequence', sequence, assets, files, captions })
+    this.#post({ type: 'sequence', sequence, assets, files, captions, copies })
     this.#audio.mix?.update(sequence)
     if (keepPlaying) return // Changing only the look shouldn't interrupt it.
     this.seek(isNew ? 0 : this.#frame)

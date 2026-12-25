@@ -1,8 +1,8 @@
 import { Star, Trash2 } from 'lucide-react'
-import { addLayoutChange, getLayout, LAYOUTS, makeTemplate, type Layout, type LayoutTransition, type Sequence } from '@editor/core'
+import { addLayoutChange, backdrop, BACKDROPS, gameplayFade, getLayout, hasShortsLayout, LAYOUTS, setGameplayFade, makeTemplate, type Layout, type LayoutTransition, type Sequence } from '@editor/core'
 import { useState } from 'react'
 import useStore, { useActiveSequence } from '../store.ts'
-import { ColorField, Section, Select } from './controls.tsx'
+import { ColorField, percent, Section, Select, Slider } from './controls.tsx'
 import { playhead } from './transport.tsx'
 
 const TRANSITIONS: { id: LayoutTransition; name: string }[] = [
@@ -13,9 +13,11 @@ const TRANSITIONS: { id: LayoutTransition; name: string }[] = [
 function Thumb({ layout }: { layout: Layout }) {
   const box = (p: Layout['facecam'], className: string) => p && (
     <i className={className} style={{ left: `${p.region.x * 100}%`, top: `${p.region.y * 100}%`, width: `${p.region.w * 100}%`, height: `${p.region.h * 100}%`,
-      borderRadius: p.look?.radius ? `${p.look.radius * 100}%` : 0 }} />
+      borderRadius: p.look?.radius ? `${p.look.radius * 100}%` : 0,
+      maskImage: p.look?.fade ? `linear-gradient(${p.region.y > 0 ? 'to bottom' : 'to top'}, transparent, #000 35%)` : undefined }} />
   )
-  return <span className="thumb">{box(layout.gameplay, 'game')}{box(layout.facecam, 'cam')}</span>
+  const behind = layout.background?.type === 'animated' ? `linear-gradient(135deg, ${layout.background.colors.join()})` : undefined
+  return <span className="thumb" style={{ background: behind }}>{box(layout.gameplay, 'game')}{box(layout.facecam, 'cam')}</span>
 }
 
 export function LayoutPanel() {
@@ -32,6 +34,7 @@ export function LayoutPanel() {
     return addLayoutChange(q, playhead.frame, layout, frames, transition)
   })
   const background = sequence.background?.type ?? 'none'
+  const moving = sequence.background?.type === 'animated' ? sequence.background : null
   const setBackground = (next: Sequence['background']) => edit((q) => { const { background: _, ...rest } = q; return next ? { ...rest, background: next } : rest }, 'background')
 
   return (
@@ -40,15 +43,24 @@ export function LayoutPanel() {
         <div className="grid">
           {LAYOUTS.map((l) => <button key={l.id} className="tile" title={l.name} onClick={() => chooseLayout(l)}><Thumb layout={l} /><small>{l.name}</small></button>)}
         </div>
-        <Select label="Background" value={background} options={[{ id: 'none', name: 'Black' }, { id: 'blur', name: 'Blurred gameplay' }, { id: 'color', name: 'Color' }]}
-          onChange={(v) => setBackground(v === 'blur' ? { type: 'blur' } : v === 'color' ? { type: 'color', color: '#1a1033' } : undefined)} />
+        <Select label="Background" value={background} options={[{ id: 'none', name: 'Black' }, { id: 'blur', name: 'Blurred gameplay' }, { id: 'color', name: 'Color' }, { id: 'animated', name: 'Moving backdrop' }]}
+          onChange={(v) => setBackground(v === 'blur' ? { type: 'blur' } : v === 'color' ? { type: 'color', color: '#1a1033' } : v === 'animated' ? backdrop('liquid') : undefined)} />
         {sequence.background?.type === 'color' && <ColorField label="Background color" value={sequence.background.color} onChange={(color) => setBackground({ type: 'color', color })} />}
+        {moving && <>
+          <div className="chips">
+            {BACKDROPS.map((b) => <button key={b.id} aria-pressed={moving.style === b.id} onClick={() => setBackground({ ...backdrop(b.id), speed: moving.speed })}>{b.name}</button>)}
+          </div>
+          <ColorField label="First color" value={moving.colors[0]} onChange={(c) => setBackground({ ...moving, colors: [c, moving.colors[1]] })} />
+          <ColorField label="Second color" value={moving.colors[1]} onChange={(c) => setBackground({ ...moving, colors: [moving.colors[0], c] })} />
+          <Slider label="Backdrop speed" value={moving.speed} min={0} max={3} step={0.1} reset={1} show={(v) => (v ? `${v.toFixed(1)}×` : 'Still')} onChange={(speed) => setBackground({ ...moving, speed })} />
+        </>}
+        {hasShortsLayout(sequence) && <Slider label="Soften gameplay edge" value={gameplayFade(sequence)} min={0} max={0.4} reset={0.16} show={percent} onChange={(fade) => edit((q) => setGameplayFade(q, fade), 'fade')} />}
       </Section>
       <Section title="Change layout at the playhead">
         <Select label="Transition" value={transition} options={TRANSITIONS} onChange={setTransition} />
         <Select label="For" value={length} options={[...['1', '2', '3', '5'].map((id) => ({ id, name: `${id} s` })), { id: 'end', name: 'The rest' }]} onChange={setLength} />
         <div className="grid">
-          {['facecam-full', 'gameplay-full', 'equal', 'floating', 'circle', 'top-40'].map(getLayout).map((l) => (
+          {['facecam-full', 'gameplay-full', 'equal', 'floating', 'circle', 'top-40', 'backdrop-card', 'backdrop-circle', 'backdrop-blur'].map(getLayout).map((l) => (
             <button key={l.id} className="tile" title={`Switch to ${l.name.toLowerCase()} here`} onClick={() => change(l.id)}><Thumb layout={l} /><small>{l.name}</small></button>
           ))}
         </div>

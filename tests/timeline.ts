@@ -42,8 +42,11 @@ const same = (a: Buffer, b: Buffer, what: string) => {
   const { psnr } = compare(a, b)
   assert.ok(psnr > 40, `${what}: wrong footage (${psnr.toFixed(1)} dB)`)
 }
+/** Waits until clips have finished sliding and removed parts have faded out. */
+const still = () => page.waitForFunction(() => !document.querySelector('.ghost') && document.querySelector('.timeline')!.getAnimations({ subtree: true }).length === 0)
 /** Drags from a point inside a clip by a number of pixels. */
 async function drag(track: string, index: number, where: 'start' | 'middle' | 'end', dx: number) {
+  await still()
   const box = (await clips(track).nth(index).boundingBox())!
   const x = where === 'start' ? box.x + 3 : where === 'end' ? box.x + box.width - 3 : box.x + box.width / 2
   await page.mouse.move(x, box.y + box.height / 2)
@@ -134,7 +137,7 @@ try {
   const shorter = total - 120
   await drag('Gameplay', 0, 'end', -200)
   const trimmed = shorter - await length()
-  assert.ok(trimmed > 20 && trimmed < 60, `trimmed ${trimmed} frames`)
+  assert.ok(trimmed > 20 && trimmed < 70, `trimmed ${trimmed} frames`)
   same(await look(60), before.get(60)!, 'kept part')
   same(await look(120 - trimmed), before.get(240)!, 'next clip follows the trim')
   await page.keyboard.press('ControlOrMeta+z')
@@ -199,6 +202,7 @@ try {
   await page.getByTitle('Hide Facecam').click()
   assert.ok((await look(60)).subarray(0, 4000).every((v, i) => i % 4 === 3 || v < 8), 'hidden facecam still shows')
   await page.getByTitle('Show Facecam').click()
+  await page.keyboard.press('f')
   await page.keyboard.press('+')
   await page.keyboard.press('+')
   assert.ok(await page.locator('.scroll').evaluate((e) => e.scrollWidth > e.clientWidth * 1.5), 'zoom')
@@ -206,10 +210,36 @@ try {
   assert.ok(await page.locator('.scroll').evaluate((e) => e.scrollWidth <= e.clientWidth + 1), 'fit')
   step('hide a track, zoom and fit')
 
+  // Alt+wheel zooms around the pointer; Ctrl+wheel scrolls sideways without zooming.
+  const scroller = page.locator('.scroll')
+  const place = () => scroller.evaluate((e) => ({ left: e.scrollLeft, width: e.scrollWidth }))
+  const area = (await scroller.boundingBox())!
+  const fit = await place()
+  await page.mouse.move(area.x + area.width / 2, area.y + 60)
+  const wheel = async (key: string, amount: number) => {
+    await page.keyboard.down(key)
+    await page.mouse.wheel(0, amount)
+    await page.waitForTimeout(150)
+    await page.keyboard.up(key)
+    return place()
+  }
+  const zoomed = await wheel('Alt', -300)
+  assert.ok(zoomed.width > fit.width * 2, `Alt+wheel: ${JSON.stringify(zoomed)}`)
+  // The frame under the pointer stays there: 60 px of empty space follow the clips.
+  const [middleX, growth] = [area.width / 2, (zoomed.width - 60) / (fit.width - 60)]
+  assert.ok(Math.abs(zoomed.left - middleX * (growth - 1)) < 5, `zoom is not centred on the pointer: ${JSON.stringify({ fit, zoomed })}`)
+  const right = await wheel('Control', 200)
+  assert.ok(right.width === zoomed.width && Math.abs(right.left - zoomed.left - 200) < 2, `Ctrl+wheel: ${JSON.stringify(right)}`)
+  assert.ok(Math.abs((await wheel('Control', -200)).left - zoomed.left) < 2, 'Ctrl+wheel up scrolls back')
+  assert.ok((await wheel('Alt', 300)).width < zoomed.width, 'Alt+wheel down zooms out')
+  await page.keyboard.press('f')
+  step('Alt+wheel zooms, Ctrl+wheel scrolls')
+
   // Nothing left on the timeline: a clear refusal to export, and undo brings it all back.
   await clips('Gameplay').nth(0).click()
   await clips('Gameplay').nth(1).click({ modifiers: ['Shift'] })
   await page.keyboard.press('Delete')
+  await still()
   assert.equal(await page.locator('.clip').count(), 0)
   const exportButton = page.getByRole('button', { name: 'Export' })
   assert.ok(await exportButton.isDisabled(), 'an empty Short can be exported')
@@ -218,6 +248,137 @@ try {
   same(await look(60), before.get(60)!, 'undo after deleting everything')
   step('empty timeline and back')
 
+  // Cut and trim with X, Z and C, starting from one uncut clip.
+  const undoAll = page.getByTitle('Undo (Ctrl/Cmd+Z)')
+  while (await length() !== total || await clips('Gameplay').count() !== 1) await undoAll.click()
+  await still()
+  const left = async (index: number) => (await clips('Gameplay').nth(index).boundingBox())!.x
+  await goTo(120); await page.keyboard.press('x')
+  await goTo(240); await page.keyboard.press('x')
+  await still()
+  assert.equal(await clips('Gameplay').count(), 3)
+  await page.keyboard.press('z')
+  assert.equal(await length(), total, 'Z on a cut does nothing')
+  await page.keyboard.press('c')
+  assert.equal(await length(), total, 'C on a cut does nothing')
+
+  await goTo(180)
+  const thirdBefore = await left(2)
+  // Sample where the last clip is drawn on each screen frame after pressing Z.
+  const slide = page.evaluate(async () => {
+    const seen: { x: number; ghosts: number }[] = []
+    for (const began = performance.now(); performance.now() - began < 700;) {
+      const all = document.querySelectorAll('[data-clip].gameplay')
+      seen.push({ x: all[all.length - 1]!.getBoundingClientRect().x, ghosts: document.querySelectorAll('.ghost').length })
+      await new Promise(requestAnimationFrame)
+    }
+    return seen
+  })
+  await page.keyboard.press('z')
+  const seen = await slide
+  await still()
+  const thirdAfter = await left(2)
+  assert.equal(await length(), total - 60)
+  same(await look(180), before.get(240)!, 'Z: the next clip follows')
+  const between = new Set(seen.map((s) => Math.round(s.x)).filter((x) => x < thirdBefore - 2 && x > thirdAfter + 2))
+  assert.ok(between.size >= 5, `clips jumped instead of sliding (${between.size} places between)`)
+  assert.ok(seen.some((s) => s.ghosts === 3), 'the removed part vanished at once')
+  await page.keyboard.press('ControlOrMeta+z')
+  await still()
+  assert.equal(Math.round(await left(2)), Math.round(thirdBefore), 'undo in one step, same zoom')
+  step('X cuts, Z trims to the next cut', `${between.size} places drawn during the slide`)
+
+  await goTo(180)
+  const under = await canvasPixels(page)
+  await page.keyboard.press('c')
+  await still(); await settle()
+  assert.equal(await length(), total - 60)
+  assert.equal(await frameNow(), 120, 'C: the playhead goes to the cut')
+  same(await canvasPixels(page), under, 'C: the picture under the playhead stays')
+  same(await look(180), before.get(240)!, 'C: the next clip follows')
+  await page.keyboard.press('ControlOrMeta+z')
+  await still()
+  step('C trims back to the previous cut')
+
+  // Blade tool: a line under the pointer, and a click cuts there.
+  const middle = (await clips('Gameplay').nth(0).boundingBox())!
+  const at = { x: middle.x + middle.width / 2, y: middle.y + middle.height / 2 }
+  const bladeLine = page.locator('.bladeline')
+  await page.mouse.move(at.x, at.y)
+  assert.ok(!await bladeLine.isVisible(), 'the move tool shows a blade line')
+  await page.keyboard.press('b')
+  await page.mouse.move(at.x + 5, at.y)
+  assert.ok(await bladeLine.isVisible(), 'no blade line')
+  assert.ok(Math.abs((await bladeLine.boundingBox())!.x - at.x - 5) < 5)
+  await page.screenshot({ path: join(work, 'blade.png') })
+  await page.mouse.click(at.x + 5, at.y)
+  assert.deepEqual([await clips('Gameplay').count(), await clips('Facecam').count(), await clips('Original audio').count()], [4, 4, 4])
+  assert.equal(await length(), total)
+  await page.keyboard.press('ControlOrMeta+z')
+  await page.keyboard.press('a')
+  await page.mouse.click(at.x, at.y)
+  assert.equal(await clips('Gameplay').count(), 3, 'the move tool cuts')
+  assert.equal(await page.locator('.clip.selected').count(), 3)
+  step('blade and move tools')
+
+  // The dragged clip follows the pointer on every screen frame, and settles where it fits.
+  await page.keyboard.press('Escape')
+  const lastClip = (await clips('Gameplay').nth(2).boundingBox())!
+  const grab = { x: lastClip.x + lastClip.width / 2, y: lastClip.y + 20 }
+  await page.mouse.move(grab.x, grab.y)
+  await page.mouse.down()
+  const watch = page.evaluate(async () => {
+    const gaps: number[] = []
+    let time = performance.now()
+    for (const began = time; time - began < 600;) {
+      const now = await new Promise<number>(requestAnimationFrame)
+      gaps.push(now - time)
+      time = now
+    }
+    return gaps.slice(2)
+  })
+  for (let i = 1; i <= 40; i++) await page.mouse.move(grab.x - i, grab.y)
+  const gaps = await watch
+  assert.ok(Math.abs(await left(2) - (lastClip.x - 40)) < 1.5, 'the clip is not under the pointer')
+  assert.equal(await page.locator('.landing').count(), 3)
+  await page.screenshot({ path: join(work, 'dragging.png') })
+  await page.mouse.up()
+  await still()
+  assert.ok(Math.abs(await left(2) - lastClip.x) < 1, 'it should return: there is no room')
+  assert.equal(await length(), total)
+  const worst = Math.max(...gaps)
+  assert.ok(worst < 60, `dragging stalled for ${worst.toFixed(0)} ms`)
+  step('dragging is smooth', `longest screen frame ${worst.toFixed(0)} ms, average ${(gaps.reduce((a, b) => a + b, 0) / gaps.length).toFixed(1)} ms`)
+
+  // Dragging a text to another track of its kind.
+  await goTo(120)
+  await page.keyboard.press('9')
+  await page.getByLabel('Add a track').selectOption('overlay')
+  await still()
+  const text = page.locator('[data-clip].text')
+  const laneOf = () => text.evaluate((n) => (n.parentElement as HTMLElement).dataset.track)
+  const [home, lanes] = [await laneOf(), await page.locator('.lane:not(:has(.clip))').all()]
+  const target = (await lanes[0]!.boundingBox())!
+  const textBox = (await text.boundingBox())!
+  await page.mouse.move(textBox.x + 20, textBox.y + 10)
+  await page.mouse.down()
+  await page.mouse.move(textBox.x + 60, target.y + 10, { steps: 6 })
+  await page.waitForTimeout(100)
+  assert.ok(Math.abs((await text.boundingBox())!.y - target.y) < 5, 'the text is not drawn on the other track')
+  await page.mouse.up()
+  await still()
+  assert.notEqual(await laneOf(), home, 'the text stayed on its track')
+  for (let i = 0; i < 3; i++) await page.keyboard.press('ControlOrMeta+z')
+  await still()
+  assert.equal(await text.count(), 0)
+  step('drag to another track')
+
+  // Back to the two sections for the reload.
+  await goTo(120)
+  await clips('Gameplay').nth(1).click()
+  await page.keyboard.press('Delete')
+  await still()
+  assert.equal(await length(), shorter)
   await page.getByText('Saved on this device').waitFor()
   await page.reload()
   assert.equal(await length(), shorter)

@@ -59,7 +59,9 @@ const saved = (page: Page) => page.getByText('Saved on this device').waitFor()
 /** A coarse picture of the program monitor at a given frame. */
 async function look(page: Page, frame: number) {
   await page.getByLabel('Short position').fill(String(frame))
-  await page.waitForTimeout(600)
+  await page.waitForTimeout(300)
+  await page.locator('.stage > canvas[data-settled=true]').waitFor()
+  await page.waitForTimeout(200)
   return page.evaluate(() => {
     const small = new OffscreenCanvas(54, 96).getContext('2d')!
     small.drawImage(document.querySelector<HTMLCanvasElement>('.stage > canvas')!, 0, 0, 54, 96)

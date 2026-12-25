@@ -4,7 +4,7 @@ import {
 } from 'mediabunny'
 import { evaluateFrame, framesToUs, planSources, type Asset, type CaptionPlan, type Sequence, type SourceRun } from '@editor/core'
 import { Compositor } from '@editor/renderer'
-import { openInput, RunReader, type DecodedFrame } from './decode.ts'
+import { openInput, readRun, type DecodedFrame, type RunReader } from './decode.ts'
 import { AUDIO_BITRATE, outputOf } from './support.ts'
 import { loadVisuals } from './visuals.ts'
 
@@ -112,7 +112,7 @@ async function renderVideo(
       for (const run of plan.runs) {
         if (run.startFrame <= frame + LOOKAHEAD && run.endFrame > frame && !readers.has(run)) {
           // With half the frames, start on one that will be shown.
-          const reader = new RunReader(sinks.get(run.assetId)!, run, sequence, Math.ceil(run.startFrame / step) * step, step)
+          const reader = readRun(sinks.get(run.assetId)!, run, sequence, Math.ceil(run.startFrame / step) * step, step)
           readers.set(run, { reader, next: advance(reader) })
         }
         const open = readers.get(run)

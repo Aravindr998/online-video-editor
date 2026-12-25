@@ -43,15 +43,17 @@ export const removeHandle = (assetId: string) => transact<unknown>('readwrite', 
 export const loadItem = (id: string) => transact<Blob | undefined>('readonly', (_, __, files) => files.get(id))
 export const saveItem = (id: string, file: Blob) => transact<unknown>('readwrite', (_, __, files) => { files.put(file, id) })
 
+export const removeItems = (ids: string[]) => transact<unknown>('readwrite', (_, __, files) => { for (const id of ids) files.delete(id) })
+
 export async function listProjects(): Promise<Project[]> {
   const projects = await transact<Project[]>('readonly', (store) => store.getAll())
   return projects.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
 /** Also forgets recordings no other project uses. The recordings themselves are never touched. */
-export async function removeProject(id: string) {
+export async function removeProject(id: string, keep: string[] = []) {
   const others = (await listProjects()).filter((p) => p.id !== id)
-  const kept = new Set(others.flatMap((p) => [...Object.keys(p.assets ?? {}), ...(p.library ?? []).map((i) => i.id)]))
+  const kept = new Set([...keep, ...others.flatMap((p) => [...Object.keys(p.assets ?? {}), ...(p.library ?? []).map((i) => i.id)])])
   await transact<unknown>('readwrite', (projects, handles, files) => {
     projects.delete(id)
     for (const store of [handles, files]) {

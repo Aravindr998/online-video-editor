@@ -31,7 +31,7 @@ export function makeRecording() {
 export async function canvasPixels(page: Page) {
   const base64 = await page.evaluate(() => {
     const context = new OffscreenCanvas(1080, 1920).getContext('2d')!
-    context.drawImage(document.querySelector<HTMLCanvasElement>('.stage > canvas')!, 0, 0)
+    context.drawImage(document.querySelector<HTMLCanvasElement>('.stage > canvas')!, 0, 0, 1080, 1920)
     const { data } = context.getImageData(0, 0, 1080, 1920)
     let text = ''
     for (let i = 0; i < data.length; i += 32768) text += String.fromCharCode(...data.subarray(i, i + 32768))

@@ -1,5 +1,7 @@
 import type { CaptionSettings, Clip, Sequence, TextAnimation, TextStyle, Word } from './model.ts'
-import { framesToUs, usToFrames } from './time.ts'
+import { expandCompounds } from './compound.ts'
+import { framesAt, sourceAt, sourceRange } from './speed.ts'
+import { framesToUs } from './time.ts'
 
 export type Transcripts = Record<string, Word[]>
 /** `index` points into the recording's transcript, so a correction can be written back. */
@@ -28,10 +30,12 @@ const PAUSE_US = 700_000
 const MAX_CHARS = 26
 
 /** The clips whose sound is heard, or failing that, seen. */
-function spokenClips(sequence: Sequence): Clip[] {
+function spokenClips(whole: Sequence): Clip[] {
+  const sequence = expandCompounds(whole)
   const heard = sequence.tracks.filter((t) => t.kind === 'audio').flatMap((t) => t.clips).filter((c) => c.assetId)
   const clips = heard.length ? heard : (sequence.tracks.find((t) => t.kind === 'video')?.clips ?? [])
-  return clips.filter((c) => c.speed !== 0).sort((a, b) => a.startFrame - b.startFrame)
+  // Nobody can be understood backwards.
+  return clips.filter((c) => !c.content && (c.speed ?? 1) > 0).sort((a, b) => a.startFrame - b.startFrame)
 }
 
 export function captionCues(sequence: Sequence, transcripts: Transcripts, maxWords: number): Cue[] {
@@ -39,9 +43,8 @@ export function captionCues(sequence: Sequence, transcripts: Transcripts, maxWor
   for (const clip of spokenClips(sequence)) {
     const words = transcripts[clip.assetId]
     if (!words?.length) continue
-    const speed = clip.speed ?? 1
-    const until = clip.sourceInUs + framesToUs(clip.durationFrames, sequence.fps) * speed
-    const at = (us: number) => clip.startFrame + usToFrames((us - clip.sourceInUs) / speed, sequence.fps)
+    const [, until] = sourceRange(clip, sequence.fps)
+    const at = (us: number) => clip.startFrame + Math.round(framesAt(clip, us, sequence.fps))
     let cue: Cue | null = null
     let previous: Word | null = null
     let chars = 0
@@ -89,11 +92,37 @@ export function mergeWords(old: Word[], added: Word[], fromUs: number, toUs: num
   return [...old.filter((w) => !inside(w)), ...added.filter(inside)].sort((a, b) => a.startUs - b.startUs)
 }
 
+/** Shortest time a word may be shown. */
+const MIN_WORD_US = 40_000
+/**
+ * Changes when a word is said, by its start, its end or both. The words before and after give way, down to the
+ * shortest time a word may take, so the order never changes.
+ */
+export function retimeWord(words: Word[], index: number, part: 'start' | 'end' | 'move', us: number): Word[] {
+  const word = words[index]
+  if (!word) return words
+  const [previous, next] = [words[index - 1], words[index + 1]]
+  const low = previous ? previous.startUs + MIN_WORD_US : 0
+  const high = next ? next.endUs - MIN_WORD_US : Infinity
+  const clamp = (v: number, from: number, to: number) => Math.round(Math.min(Math.max(from, to), Math.max(from, v)))
+  let { startUs, endUs } = word
+  if (part === 'start') startUs = clamp(us, low, endUs - MIN_WORD_US)
+  else if (part === 'end') endUs = clamp(us, startUs + MIN_WORD_US, high)
+  else {
+    const length = Math.min(endUs - startUs, high - low)
+    startUs = clamp(us, low, high - length)
+    endUs = startUs + length
+  }
+  if (startUs === word.startUs && endUs === word.endUs) return words
+  return words.map((w, i) => (i === index ? { ...w, startUs, endUs }
+    : w === previous && w.endUs > startUs ? { ...w, endUs: startUs } : w === next && w.startUs < endUs ? { ...w, startUs: endUs } : w))
+}
+
 /** Stretches of the recording a Short uses, joined where they touch. */
 export function spokenRanges(sequence: Sequence): { assetId: string; fromUs: number; toUs: number }[] {
   const ranges: { assetId: string; fromUs: number; toUs: number }[] = []
   for (const c of spokenClips(sequence).sort((a, b) => a.sourceInUs - b.sourceInUs)) {
-    const toUs = c.sourceInUs + framesToUs(c.durationFrames, sequence.fps) * (c.speed ?? 1)
+    const toUs = Math.round(sourceRange(c, sequence.fps)[1])
     const last = ranges.findLast((r) => r.assetId === c.assetId)
     if (last && c.sourceInUs <= last.toUs + 1000) last.toUs = Math.max(last.toUs, toUs)
     else ranges.push({ assetId: c.assetId, fromUs: c.sourceInUs, toUs })
@@ -140,11 +169,10 @@ export function wordsToSource(sequence: Sequence, words: Word[]): Transcripts {
   for (const clip of spokenClips(sequence)) {
     const from = framesToUs(clip.startFrame, sequence.fps)
     const to = framesToUs(clip.startFrame + clip.durationFrames, sequence.fps)
-    const speed = clip.speed ?? 1
     for (const w of words) {
       const middle = (w.startUs + w.endUs) / 2
       if (middle < from || middle >= to) continue
-      const map = (us: number) => Math.round(clip.sourceInUs + (us - from) * speed);
+      const map = (us: number) => Math.round(sourceAt(clip, ((us - from) * sequence.fps.num) / (sequence.fps.den * 1e6), sequence.fps));
       (result[clip.assetId] ??= []).push({ ...w, startUs: map(w.startUs), endUs: map(w.endUs) })
     }
   }

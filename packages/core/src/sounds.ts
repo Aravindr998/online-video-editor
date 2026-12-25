@@ -1,5 +1,6 @@
 /*
- * Original sound effects, made from arithmetic so there is nothing to license or download.
+ * Original sound effects, made from arithmetic. The editor no longer offers them: people use their own sounds.
+ * They stay here because saved Shorts may contain them.
  * The noise is seeded: a sound is the same every time.
  */
 export const SOUND_RATE = 48_000

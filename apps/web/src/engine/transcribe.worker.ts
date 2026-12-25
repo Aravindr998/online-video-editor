@@ -1,7 +1,6 @@
-import { env, pipeline, type AutomaticSpeechRecognitionPipeline } from '@huggingface/transformers'
-import wasmMjs from 'onnxruntime-web/ort-wasm-simd-threaded.jspi.mjs?url'
-import wasm from 'onnxruntime-web/ort-wasm-simd-threaded.jspi.wasm?url'
+import { pipeline, type AutomaticSpeechRecognitionPipeline } from '@huggingface/transformers'
 import type { Word } from '@editor/core'
+import { checkSupport, downloadProgress, hasGpu } from './models.ts'
 
 export type TranscribeRequest = { model: string; language: string | null; samples: Float32Array; offsetUs: number }
 export type TranscribeEvent =
@@ -11,27 +10,17 @@ export type TranscribeEvent =
   | { type: 'error'; message: string }
 
 const post = (event: TranscribeEvent) => self.postMessage(event)
-const absolute = (url: string) => new URL(url, self.location.origin).href
-env.allowLocalModels = false
-env.useWasmCache = false
-env.backends.onnx.wasm!.wasmPaths = { mjs: absolute(wasmMjs), wasm: absolute(wasm) }
 
 let loaded: { model: string; run: Promise<AutomaticSpeechRecognitionPipeline> } | undefined
 
 function load(model: string) {
   if (loaded?.model === model) return loaded.run
-  const files = new Map<string, { loaded: number; total: number }>()
   const run = (async () => {
-    const gpu = 'gpu' in navigator && !!(await (navigator as any).gpu.requestAdapter().catch(() => null))
+    const gpu = await hasGpu()
     return pipeline('automatic-speech-recognition', model, {
       device: gpu ? 'webgpu' : 'wasm',
       dtype: gpu ? { encoder_model: model.includes('turbo') ? 'q4' : 'fp32', decoder_model_merged: 'q4' } : 'q8',
-      progress_callback: (p: any) => {
-        if (p.status !== 'progress' || !p.total) return
-        files.set(p.file, p)
-        const all = [...files.values()]
-        post({ type: 'loading', done: all.reduce((n, f) => n + f.loaded, 0) / all.reduce((n, f) => n + f.total, 0) })
-      },
+      progress_callback: downloadProgress((done) => post({ type: 'loading', done })),
     }) as Promise<AutomaticSpeechRecognitionPipeline>
   })()
   loaded = { model, run }
@@ -41,7 +30,7 @@ function load(model: string) {
 
 self.onmessage = async ({ data: { model, language, samples, offsetUs } }: MessageEvent<TranscribeRequest>) => {
   try {
-    if (!('Suspending' in WebAssembly)) throw new Error('Transcription needs Chrome or Edge 137 or newer.')
+    checkSupport('Transcription')
     const run = await load(model)
     post({ type: 'listening' })
     const result = await run(samples, {

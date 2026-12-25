@@ -1,6 +1,9 @@
 import type { Word } from '@editor/core'
-import type { AnalyzeEvent } from './analyze.worker.ts'
+import { LEVEL_SECONDS } from '@editor/core'
+import type { InputAudioTrack } from 'mediabunny'
+import type { AnalyzeEvent, AnalyzeRequest } from './analyze.worker.ts'
 import { openInput } from './decode.ts'
+import type { LaughterEvent } from './laughter.worker.ts'
 import { getFile } from './media.ts'
 import { decodeStretch } from './mix.ts'
 import { loadItem, saveItem } from './storage.ts'
@@ -19,20 +22,74 @@ export const LANGUAGES = [
 const levels = new Map<string, Float32Array>()
 export const knownLevels = (assetId: string) => levels.get(assetId)
 
-/** Loudness over the whole recording. Kept in browser storage, so each recording is analysed once. */
-export async function analyzeLevels(assetId: string, seconds: number, onProgress: (done: number) => void, signal: AbortSignal): Promise<Float32Array> {
-  const known = levels.get(assetId)
-  if (known) return known
-  const key = `levels-${assetId}`
+/** Works something out about a whole recording, once: the result is kept in browser storage. */
+async function once(key: string, work: () => Promise<Float32Array<ArrayBuffer>>): Promise<Float32Array> {
   const stored = await loadItem(key).catch(() => undefined)
-  if (stored) {
-    const values = new Float32Array(await stored.arrayBuffer())
-    levels.set(assetId, values)
-    return values
-  }
+  if (stored) return new Float32Array(await stored.arrayBuffer())
+  const result = await work()
+  await saveItem(key, new Blob([result])).catch(() => {})
+  return result
+}
+
+/** Loudness over the whole recording. */
+export async function analyzeLevels(assetId: string, seconds: number, onProgress: (done: number) => void, signal: AbortSignal): Promise<Float32Array> {
+  const known = levels.get(assetId) ?? await once(`levels-${assetId}`, () => analyze('sound', assetId, seconds, onProgress, signal))
+  levels.set(assetId, known)
+  return known
+}
+/** How much the picture changes in each second. */
+export const analyzeChanges = (assetId: string, seconds: number, onProgress: (done: number) => void, signal: AbortSignal) =>
+  once(`changes-${assetId}`, () => analyze('picture', assetId, seconds, onProgress, signal))
+
+const LISTEN_SECONDS = 5
+/** Laughter is rarely quiet, so on a long recording only this many of its loudest stretches are listened to. */
+const MOST_STRETCHES = 360
+
+/** How likely someone laughs in each second, 0–1. */
+export const findLaughter = (assetId: string, loud: Float32Array, onProgress: (done: number, text: string) => void, signal: AbortSignal) => once(`laughter-${assetId}`, async () => {
+  using input = openInput(getFile(assetId))
+  const track = (await input.getPrimaryAudioTrack())!
+  const seconds = Math.ceil(loud.length * LEVEL_SECONDS)
+  const result = new Float32Array(seconds)
+  const size = LISTEN_SECONDS / LEVEL_SECONDS
+  const stretches = Array.from({ length: Math.ceil(seconds / LISTEN_SECONDS) }, (_, i) => ({ from: i * LISTEN_SECONDS, peak: loud.subarray(i * size, (i + 1) * size).reduce((a, b) => Math.max(a, b), 0) }))
+    .filter((s) => s.peak > 0.003).sort((a, b) => b.peak - a.peak).slice(0, MOST_STRETCHES).sort((a, b) => a.from - b.from)
+  const worker = new Worker(new URL('./laughter.worker.ts', import.meta.url), { type: 'module' })
+  try {
+    for (const [i, { from }] of stretches.entries()) {
+      signal.throwIfAborted()
+      const samples = await speechSamples(track, from, from + LISTEN_SECONDS)
+      const chance = await new Promise<number>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Canceled', 'AbortError')), { once: true })
+        worker.onerror = (e) => reject(new Error(e.message || 'Listening for laughter stopped unexpectedly.'))
+        worker.onmessage = ({ data }: MessageEvent<LaughterEvent>) => {
+          if (data.type === 'loading') onProgress(data.done, 'Downloading the sound model (first time only)')
+          else if (data.type === 'done') resolve(data.chance)
+          else reject(new Error(data.message))
+        }
+        worker.postMessage(samples, [samples.buffer])
+      })
+      result.fill(chance, from, from + LISTEN_SECONDS)
+      onProgress((i + 1) / stretches.length, 'Listening for laughter')
+    }
+    return result
+  } finally { worker.terminate() }
+})
+
+/** One channel at the rate that speech and sound models expect. */
+async function speechSamples(track: InputAudioTrack, from: number, to: number) {
+  const buffer = await decodeStretch(track, from, to)
+  const context = new OfflineAudioContext(1, Math.max(1, Math.ceil(buffer.duration * 16_000)), 16_000)
+  const node = new AudioBufferSourceNode(context, { buffer })
+  node.connect(context.destination)
+  node.start()
+  return (await context.startRendering()).getChannelData(0)
+}
+
+async function analyze(kind: AnalyzeRequest['kind'], assetId: string, seconds: number, onProgress: (done: number) => void, signal: AbortSignal) {
   const worker = new Worker(new URL('./analyze.worker.ts', import.meta.url), { type: 'module' })
   try {
-    const result = await new Promise<Float32Array<ArrayBuffer>>((resolve, reject) => {
+    return await new Promise<Float32Array<ArrayBuffer>>((resolve, reject) => {
       signal.addEventListener('abort', () => reject(new DOMException('Canceled', 'AbortError')))
       worker.onerror = (e) => reject(new Error(e.message))
       worker.onmessage = ({ data }: MessageEvent<AnalyzeEvent>) => {
@@ -40,11 +97,8 @@ export async function analyzeLevels(assetId: string, seconds: number, onProgress
         else if (data.type === 'done') resolve(data.levels)
         else reject(new Error(data.message))
       }
-      worker.postMessage({ file: getFile(assetId), seconds })
+      worker.postMessage({ kind, file: getFile(assetId), seconds } satisfies AnalyzeRequest)
     })
-    levels.set(assetId, result)
-    await saveItem(key, new Blob([result])).catch(() => {})
-    return result
   } finally { worker.terminate() }
 }
 
@@ -82,12 +136,7 @@ export async function transcribe(
   for (let from = fromUs; from < toUs; from += PART_SECONDS * 1e6) {
     signal.throwIfAborted()
     const to = Math.min(toUs, from + PART_SECONDS * 1e6)
-    const buffer = await decodeStretch(track, from / 1e6, to / 1e6)
-    const context = new OfflineAudioContext(1, Math.max(1, Math.ceil(buffer.duration * 16_000)), 16_000)
-    const node = new AudioBufferSourceNode(context, { buffer })
-    node.connect(context.destination)
-    node.start()
-    const samples = (await context.startRendering()).getChannelData(0)
+    const samples = await speechSamples(track, from / 1e6, to / 1e6)
     const words = await new Promise<Word[]>((resolve, reject) => {
       const stop = () => {
         // The model can't be interrupted, so end the worker. The download stays cached.

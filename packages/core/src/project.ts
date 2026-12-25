@@ -1,8 +1,9 @@
 import type { Asset, Highlight, LibraryItem, Rect, Sequence } from './model.ts'
 import type { Transcripts } from './captions.ts'
+import { expandCompounds } from './compound.ts'
 
 /** Raise this and add a migration in parseProject whenever saved data changes shape. */
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 export interface Project {
   schemaVersion: number
@@ -32,9 +33,10 @@ export function parseProject(data: unknown): Project {
   if (typeof p.id !== 'string' || typeof p.name !== 'string' || !assets || !p.facecamCrops
     || !Array.isArray(highlights) || !Array.isArray(sequences)
     || highlights.some((h) => !assets[h.assetId])
-    || sequences.some((q) => q.tracks.some((t) => t.clips.some((c) => !c.content && !assets[c.assetId])))) {
+    || sequences.some((q) => expandCompounds(q).tracks.some((t) => t.clips.some((c) => !c.content && !assets[c.assetId])))) {
     throw new Error('This project is damaged and can\'t be opened.')
   }
-  // Version 1 had no transcripts or library. Everything it did have still means the same.
+  // Version 1 had no transcripts or library, and version 2 no compounds, masks, curves, groups or playing backwards.
+  // Everything they did have still means the same.
   return { ...p, schemaVersion: SCHEMA_VERSION, transcripts: p.transcripts ?? {}, library: p.library ?? [] } as Project
 }

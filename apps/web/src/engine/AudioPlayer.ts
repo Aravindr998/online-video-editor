@@ -1,7 +1,7 @@
 import { AudioBufferSink, type Input, type InputAudioTrack } from 'mediabunny'
-import { clipEnd, clipSpeed, framesToUs, heardTracks, type Clip, type Sequence } from '@editor/core'
+import { clipEnd, clipSpeed, framesToUs, heardTracks, isWarped, type Clip, type Sequence } from '@editor/core'
 import { openInput } from './decode.ts'
-import { isHeard, loadSound, Mix, playPiece, type Speech } from './mix.ts'
+import { isHeard, loadSound, Mix, playPiece, warpStretch, type Speech } from './mix.ts'
 
 const AHEAD_SECONDS = 1
 
@@ -46,7 +46,7 @@ export class AudioPlayer {
         if (offset > AHEAD_SECONDS) buffered()
         await this.#until(offset, await (offset > AHEAD_SECONDS ? startAt : 0), context, session)
         const play = (buffer: AudioBuffer, zero: number, at: number, from: number, length: number) => {
-          const speed = clip.content ? 1 : clipSpeed(clip)
+          const speed = clip.content || isWarped(clip) ? 1 : clipSpeed(clip)
           const when = zero + offset + at / speed
           const late = Math.max(0, context.currentTime - when) * speed
           if (length <= late || session !== this.#session) return
@@ -63,6 +63,19 @@ export class AudioPlayer {
         }
         const track = await this.#track(clip.assetId, files)
         if (!track) continue
+        if (isWarped(clip)) {
+          const start = seconds(skipped)
+          const length = seconds(clip.durationFrames) - start
+          for (let at = 0; at < length; at++) {
+            const buffer = await warpStretch(track, clip, sequence, start + at, Math.min(1, length - at), () => session !== this.#session)
+            if (session !== this.#session) return
+            buffered()
+            const zero = await startAt
+            play(buffer, zero, at, 0, buffer.duration)
+            await this.#until(offset + at, zero, context, session)
+          }
+          continue
+        }
         const speed = clipSpeed(clip)
         const from = clip.sourceInUs / 1e6 + seconds(skipped) * speed
         const until = clip.sourceInUs / 1e6 + seconds(clip.durationFrames) * speed

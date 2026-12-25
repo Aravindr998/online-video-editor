@@ -14,6 +14,10 @@ export interface LayerFx {
 export interface Pass {
   /** Canvas pixels. */
   area: Rect
+  /** Rounded corners of the area, in canvas pixels. */
+  radius: number
+  /** How many layers it changes, from the back. Layers in front of those are drawn after it and stay untouched. */
+  after: number
   zoom: number; panX: number; panY: number; rotate: number
   rgbSplit: number; pixelate: number; blurX: number; blurY: number; radial: number; glitch: number; wave: number; waveAt: number
   flash: [number, number, number, number]
@@ -23,7 +27,7 @@ export interface Pass {
 
 export const noFx = (): LayerFx => ({ zoom: 1, panX: 0, panY: 0, moveX: 0, moveY: 0, scaleX: 1, scaleY: 1, rotate: 0, exposure: 0, saturation: 0 })
 export const noPass = (area: Rect): Pass => ({
-  area, zoom: 1, panX: 0, panY: 0, rotate: 0, rgbSplit: 0, pixelate: 0, blurX: 0, blurY: 0, radial: 0, glitch: 0, wave: 0, waveAt: 0,
+  area, radius: 0, after: 0, zoom: 1, panX: 0, panY: 0, rotate: 0, rgbSplit: 0, pixelate: 0, blurX: 0, blurY: 0, radial: 0, glitch: 0, wave: 0, waveAt: 0,
   flash: [0, 0, 0, 0], vignette: 0, exposure: 0, saturation: 0, hue: 0, glow: 0, bars: 0, seed: 0,
 })
 
@@ -156,18 +160,22 @@ export function effectsAt(sequence: Sequence, frame: number): FrameFx {
       if (!type) continue
       const moment: Moment = {
         t: local / Math.max(1, clip.durationFrames - 1), seconds: local / fps, k: keyed(clip, 'intensity', local, intensity),
-        speed, angle: (direction * PI) / 180, seed: hash(clip.id),
+        speed, angle: (direction * PI) / 180, seed: hash(clip.id.split(':').at(-1)!), // Without the ID of a compound clip in front, so joining clips changes nothing.
       }
       if (target !== 'all' && type.layer) type.layer(moment, result[target])
       else if (type.pass) type.pass(moment, result.passes[target] ??= noPass(EMPTY))
-      else type.layer!(moment, result.facecam)
+      else {
+        // Movements have no version for the whole picture, so both layers move.
+        type.layer!(moment, result.facecam)
+        type.layer!(moment, result.gameplay)
+      }
     }
   }
   return result
 }
 
-/** Several clips placed at once, offset in seconds from where they are added. */
-export interface Combo { id: string; name: string; items: { at: number; seconds: number; content: Exclude<Content, { type: 'text' | 'image' }> }[] }
+/** Several clips placed at once, offset in seconds from where they are added. Picture only: effects never add sound. */
+export interface Combo { id: string; name: string; items: { at: number; seconds: number; content: Extract<Content, { type: 'effect' | 'layout' }> }[] }
 
 const fx = (effect: string, at = 0, intensity = 1, seconds?: number, target?: EffectTarget): Combo['items'][number] => {
   const type = byId.get(effect)!
@@ -175,15 +183,14 @@ const fx = (effect: string, at = 0, intensity = 1, seconds?: number, target?: Ef
 }
 const cam = (at: number, seconds: number, transition: LayoutTransition = 'snap', layout = 'facecam-full'): Combo['items'][number] =>
   ({ at, seconds, content: { type: 'layout', layout, transition, transitionFrames: 10 } })
-const sfx = (id: string, at = 0): Combo['items'][number] => ({ at, seconds: 0, content: { type: 'sound', soundId: `builtin:${id}`, durationUs: 0 } })
 
 export const COMBOS: Combo[] = [
-  { id: 'funny', name: 'Funny reaction', items: [cam(0, 1.6, 'elastic'), fx('zoom-quick', 0.2, 0.8, 1.3), sfx('boing')] },
-  { id: 'epic', name: 'Epic kill', items: [fx('hit', 0, 1.2), fx('shockwave'), fx('glow', 0.1, 0.8, 1.2), sfx('impact'), sfx('bass-drop', 0.05)] },
-  { id: 'awkward', name: 'Awkward moment', items: [cam(0, 2.5, 'smooth'), fx('zoom-slow', 0, 0.8, 2.5), fx('desaturate', 0, 0.8, 2.5), sfx('crickets')] },
-  { id: 'fail', name: 'Unexpected fail', items: [fx('shake', 0, 1.2), fx('red-flash'), sfx('fail'), cam(0.4, 1.6, 'bounce')] },
-  { id: 'rage', name: 'Rage moment', items: [cam(0, 1.6), fx('shake', 0, 1.6, 1.6), fx('red-flash', 0, 0.8, 0.6), fx('vignette', 0, 1, 1.6), sfx('glitch')] },
-  { id: 'suspense', name: 'Suspense', items: [fx('zoom-slow', 0, 0.8, 3, 'gameplay'), fx('vignette', 0, 1, 3), sfx('riser')] },
+  { id: 'funny', name: 'Funny reaction', items: [cam(0, 1.6, 'elastic'), fx('zoom-quick', 0.2, 0.8, 1.3)] },
+  { id: 'epic', name: 'Epic kill', items: [fx('hit', 0, 1.2), fx('shockwave'), fx('glow', 0.1, 0.8, 1.2)] },
+  { id: 'awkward', name: 'Awkward moment', items: [cam(0, 2.5, 'smooth'), fx('zoom-slow', 0, 0.8, 2.5), fx('desaturate', 0, 0.8, 2.5)] },
+  { id: 'fail', name: 'Unexpected fail', items: [fx('shake', 0, 1.2), fx('red-flash'), cam(0.4, 1.6, 'bounce')] },
+  { id: 'rage', name: 'Rage moment', items: [cam(0, 1.6), fx('shake', 0, 1.6, 1.6), fx('red-flash', 0, 0.8, 0.6), fx('vignette', 0, 1, 1.6)] },
+  { id: 'suspense', name: 'Suspense', items: [fx('zoom-slow', 0, 0.8, 3, 'gameplay'), fx('vignette', 0, 1, 3)] },
 ]
 
 /** How far a layout change has gone at a frame: which layout it leaves, which it reaches, and how much. */

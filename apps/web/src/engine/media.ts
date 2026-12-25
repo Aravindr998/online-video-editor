@@ -39,6 +39,16 @@ export async function pickVideo(): Promise<Picked | null> {
   })
 }
 
+/** Files dropped on the page. Call it during the drop event itself: afterwards the browser hides them. */
+export function droppedFiles(data: DataTransfer): Promise<Picked>[] {
+  return [...data.items].filter((i) => i.kind === 'file').map(async (item) => {
+    const file = item.getAsFile()
+    const handle = await Promise.resolve((item as any).getAsFileSystemHandle?.()).catch(() => null)
+    if (!file || handle?.kind === 'directory') throw new Error('Drop files, not folders.')
+    return { file, handle: handle ?? null }
+  })
+}
+
 /** Identifies a recording from its size and three small samples, so even 20 GB files take milliseconds. */
 export async function fingerprint(file: File): Promise<string> {
   const CHUNK = 65_536

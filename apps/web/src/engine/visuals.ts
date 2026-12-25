@@ -1,4 +1,4 @@
-import { allClips, parseCube, type CaptionPlan, type Sequence, type TextStyle } from '@editor/core'
+import { allClips, expandCompounds, parseCube, type CaptionPlan, type Sequence, type TextStyle } from '@editor/core'
 import type { Compositor } from '@editor/renderer'
 import { loadFonts } from './fonts.ts'
 import { loadItem } from './storage.ts'
@@ -22,7 +22,7 @@ async function decodeImage(blob: Blob): Promise<{ image: ImageBitmap | VideoFram
 }
 
 export function textsOf(sequence: Sequence, captions?: CaptionPlan): { style: TextStyle; text: string }[] {
-  const texts = allClips(sequence).flatMap((c) => (c.content?.type === 'text' ? [{ style: c.content.style, text: c.content.text }] : []))
+  const texts = allClips(expandCompounds(sequence)).flatMap((c) => (c.content?.type === 'text' ? [{ style: c.content.style, text: c.content.text }] : []))
   if (captions?.cues.length) texts.push({ style: captions.settings.style, text: captions.cues.flatMap((c) => c.words.map((w) => w.text)).join(' ') })
   return texts
 }
@@ -31,7 +31,7 @@ export function textsOf(sequence: Sequence, captions?: CaptionPlan): { style: Te
 export async function loadVisuals(compositor: Compositor, sequence: Sequence, plan: { captions?: CaptionPlan }): Promise<boolean> {
   const images = new Set<string>()
   const luts = new Set<string>()
-  for (const clip of allClips(sequence)) {
+  for (const clip of allClips(expandCompounds(sequence))) {
     if (clip.content?.type === 'image' && !compositor.hasImage(clip.content.itemId)) images.add(clip.content.itemId)
     if (clip.lutId && !compositor.hasLut(clip.lutId)) luts.add(clip.lutId)
   }

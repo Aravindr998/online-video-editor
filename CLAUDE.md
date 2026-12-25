@@ -4,7 +4,7 @@ A web app that turns multi-hour YouTube gaming livestreams (5–20 GB) into vert
 
 Workflow: import once → scrub → mark highlight → create sequence → facecam/gameplay layout → effects, captions, audio → preview → export → next Short from the same source.
 
-**Current state (2026-12-24):** https://shorts-editor.pages.dev still runs milestone 1, saving, the timeline and undo. Everything since then (gameplay repositioning, M3–M6 and most of M7) works in this code but **is not deployed yet**. It has only been tested with synthetic footage and computer-made English speech; try it on a real livestream first.
+**Current state (2026-12-25):** https://shorts-editor.pages.dev still runs milestone 1, saving, the timeline and undo. Everything since then (gameplay repositioning, M3–M6, M7 without cloud sync, and the second round of editing tools) works in this code but **is not deployed yet**. It has only been tested with synthetic footage and computer-made English speech; try it on a real livestream first. Finding laughter runs, but nobody has tried it on real laughter yet.
 
 ## Status rules
 
@@ -22,7 +22,7 @@ Workflow: import once → scrub → mark highlight → create sequence → facec
 - [x] **M4 Style** — keyframes, effects, combos, quick reactions, transitions, text
 - [x] **M5 Audio** — mixer, processing, ducking, sounds
 - [~] **M6 Speech** — transcription, captions, transcript search, suggestions. To do: judge Malayalam–English on real clips
-- [~] **M7 Finish** — color, LUTs, chroma key, shortcuts, diagnostics, PWA, codecs, project files. Not built: free-form masks, proxies, cloud sync
+- [~] **M7 Finish** — color, LUTs, chroma key, shortcuts, diagnostics, PWA, codecs, project files, masks, light copies. Not built: cloud sync
 
 First-release workflow from the spec: select a large file, navigate, mark, create sequence, duplicate video layer, crop facecam, reposition gameplay and export are done. The site is deployed. All of it is built.
 
@@ -65,15 +65,18 @@ File on disk (never copied, uploaded or read whole)
 4. **The audio clock is the master in preview.** `ProgramPlayer` tells the worker when a frame is due, and the worker shows the newest due frame of each run and drops late ones. Runs open 2 s before they are needed, and playback starts only when every run in that window is ready; without that, a cut just after pressing play froze on footage with 5 s between keyframes. The source monitor still uses `<video>`.
 5. **Exports stream to disk.** With a save dialog we write to the chosen file; otherwise to OPFS, then a normal download. A failed or canceled export is never committed. Never delete a chosen file that has content.
 6. **No cross-origin isolation (COOP/COEP) yet.** Nothing here uses `SharedArrayBuffer`. Isolation complicates loading AI models and third-party assets, so add it only when a feature needs wasm threads.
-7. **`connect-src` in the CSP** makes the browser itself block sending footage elsewhere. The only other origins are huggingface.co and *.hf.co, for speech models. Add any further one deliberately.
+7. **`connect-src` in the CSP** makes the browser itself block sending footage elsewhere. The other origins are huggingface.co and *.hf.co for the speech and laughter models, and api.openverse.org, freesound.org, cdn.freesound.org and upload.wikimedia.org for free sounds. Add any further one deliberately.
 
 8. **A recording's ID is its content fingerprint** (size plus three 64 KB samples, SHA-256). Renamed, moved or copied files reconnect; a different file is refused even with the same name and size.
 
 ## Everything is a clip
 
 - Text, images, sounds, effects and layout changes are ordinary clips with `content`, on tracks of kind `overlay`, `audio`, `effect` or `layout`. So cutting, moving, undo and saving work for all of them. Footage sets the length of a Short; clips with `content` follow it and never block a ripple.
-- `evaluateFrame()` returns `layers` → `passes` (whole-picture effects) → `overlays` (text, images, captions). Effects are entries in `core/effects.ts`, layouts in `core/layouts.ts`, sounds are synthesised by `core/sounds.ts`.
+- `evaluateFrame()` returns `layers` → `passes` (whole-picture effects) → `overlays` (text, images, captions). A pass changes only the first `after` layers, so a gameplay effect never touches a facecam floating over it. Effects are entries in `core/effects.ts`, layouts in `core/layouts.ts`, moving backdrops in `core/backdrops.ts` (drawn by `BACKDROP_FRAGMENT`), old generated sounds are synthesised by `core/sounds.ts`.
 - **Captions** are words per recording in source time (`Project.transcripts`) plus `sequence.captions` for the look. `captionCues()` works out the cues, so cuts never break them and a correction applies to every Short.
+- **Playback speed and direction** are `Clip.speed` (negative is backwards) and `Clip.curve`, points along the recording; `core/speed.ts` converts both ways. A decoder only runs forwards, so `BackwardReader` in `decode.ts` decodes a batch and hands it out last frame first. Warped sound is rendered before playing in `mix.ts`.
+- **Compound clips** keep their own tracks in `content`. `expandCompounds()` replaces them with their contents before anything is drawn, played or exported, with IDs `<compound>:<clip>`. A change to a whole layer must go through `alsoInside()`. Taking one apart keeps the clip IDs, because the pattern of random effects follows from them.
+- **Masks** are polygons in the clip's box (`core/mask.ts`), drawn in the layer shader.
 - **Templates** (layout, crop, captions, color, sound, output) live in localStorage for all projects. The starred one is applied to every new Short.
 - **Commands** in `commands.ts` hold every shortcut; users can change the keys.
 - Library files (images, sounds, fonts, LUTs) are copied into IndexedDB. Font IDs start with `font-`.
@@ -82,6 +85,23 @@ File on disk (never copied, uploaded or read whole)
 
 - `engine/mix.ts` builds one WebAudio graph for playback and export. Export renders it in 20 s pieces on the main thread and hands the samples to the export worker. Ducking and noise reduction are worklets in `public/worklets/mix.js`.
 - "The original is loud" ducking follows volume; "Someone speaks" uses the caption words. Keep the labels different.
+
+## Light copies and long work
+
+- Light copies (`engine/lightCopies.ts`) are 360p, 480p or 720p files of parts of a recording, in OPFS. Only the preview worker reads them, and only when one covers the whole run; export never does.
+- Anything slow goes through `runTask()` in `tasks.ts`, so the status bar can show and stop it.
+- `analyze.worker.ts` finds loud moments and big changes between key frames. `laughter.worker.ts` runs a sound classifier (about 60 MB, from huggingface.co). Both speech and laughter load their runtime through `models.ts`.
+
+## Media library and free sounds
+
+- The Media tab shows the project's recordings, sounds and images. Anything dragged from the side panel uses HTML drag-and-drop with `MEDIA_DRAG` and an ID; `dropItem()` in `project.ts` places it. Everything on the timeline itself uses pointer events.
+- `engine/freeSounds.ts` offers only CC0 sounds and checks the licence of every result. Without a key it asks Openverse, which allows 10 searches a day per address. With the user's own Freesound key (localStorage, sent only to freesound.org as a header) it asks Freesound. Files are the 128 kbps previews; originals need a Freesound login.
+- **Sound collection** (`collection.ts`): the user's own sounds, for all projects. "Add a folder" copies them into IndexedDB, with the list in localStorage. Each first-level subfolder is its own collection (such as Uppbeat), removable in one go. `sound-names.json` in the folder gives names, groups and collections. Using a sound also puts it in `Project.library`, so it survives removal and backups.
+- Never put the user's sounds in this repository or the build: the site is public, and subscription sounds and meme clips may not be passed on.
+- `LOCAL_SOUNDS` in `apps/web/.env.local` (not in git) names a folder whose own sounds, not those in subfolders, load by themselves in `npm run dev`. It is a dev-server plugin, so builds never contain them. Pixabay files are not CC0 (only those from before 2019 are) and may not be passed on unchanged.
+- The generated sounds in `core/sounds.ts` are no longer offered, but stay because saved Shorts may contain them.
+- Myinstants can't be built in: its pages send no CORS header, and we found no API.
+- Nothing is sent before the user searches. Uppbeat has no public API, so its files are downloaded by hand and dropped on the timeline.
 
 ## Speech
 
@@ -92,6 +112,7 @@ File on disk (never copied, uploaded or read whole)
 
 - **Fonts in workers:** a font string used once before its font has loaded shows the fallback for ever. `fontsChanged()` makes the string new; call it after adding fonts.
 - **Damaged decoding:** with eight browsers decoding at once, the graphics card once returned broken frames without an error. Export therefore decodes in software where it can (`exactSink`), about 8% slower.
+- **Blocked cursor while dragging:** if anything is selected, even invisibly, the browser starts its own drag-and-drop and cancels the pointer. `main.tsx` blocks `dragstart` outside text fields, and the picture areas have `user-select: none`.
 
 ## Timeline editing
 
@@ -100,6 +121,12 @@ File on disk (never copied, uploaded or read whole)
 - Ripple opens or closes space on **all** tracks, and only where no track is using it, so tracks can't slip out of sync.
 - UI changes go through `edit()` in the store, which records undo. Drags use `previewEdit()` while moving and one `commitEdit()` on release. Undo is per Short, 200 steps, and isn't kept after a reload.
 - The playhead lives outside React (`playhead` in `ui/transport.tsx`).
+- **Dragging stays off the store.** Every store change restarts the preview's decoders, which made drags stutter. Moved clips follow the pointer through `style.transform`, a trim is a local `draft`, and the store changes once, on release. Only slipping updates the preview live.
+- **The volume line** on sound clips is `VolumeLine.tsx`; its scale is `volumeToHeight()` in `core/audio.ts`. It is also a local draft until release. With volume keyframes the whole curve moves. Only the line takes the pointer, so the clip can still be dragged beside it.
+- **Edits are shown as movement.** `describeMotion()` in `core/motion.ts` compares the Short before and after any edit (undo too), and `Timeline.tsx` slides the clips and fades out what was removed. A new edit needs no animation code. Tests must wait for `still()` before measuring clips.
+- On the timeline, Alt+wheel zooms and Ctrl/Cmd+wheel scrolls sideways. A trackpad pinch arrives as Ctrl+wheel without the key, and zooms.
+- Fit doesn't zoom in again when a Short gets shorter, because rescaling after each trim is disorienting. F fits it again.
+- Z and C (`uncutRange`, `removeRange`) cut all unlocked footage tracks, and do nothing exactly on a cut. The blade cuts the clicked clip and its links.
 
 ## Gameplay framing
 
@@ -162,15 +189,18 @@ npm test             Unit tests
 npm run test:e2e     Build, then test in real Chrome (needs Chrome and ffmpeg on the dev machine only)
 node tests/timeline.ts   Timeline tests only: cuts, trims, moves, undo, playback and export across cuts
 node tests/framing.ts    Gameplay move and zoom only
-node tests/features.ts [part …]   Layouts, effects, text, sound, speed, batch, formats, suggestions, offline. Parts run at the same time
-node tests/speech.ts [0-2]   Transcription with the Windows system voice; downloads the model
+node tests/features.ts [part …]   Layouts, effects, text, sound, speed, batch, formats, suggestions, offline. Parts run at the same time; if some time out, run those two at a time
+node tests/editing.ts [part …]   Backwards, speed curves, masks, compound clips, slide, groups, keyframe graphs, panels, word timing, light copies
+node tests/checks.ts [part …]    Tracks, playback keys, own shortcuts, combos, GIFs, sound shaping, highlights, other shapes, updates
+node tests/speech.ts [0-2]   Transcription with the Windows system voice. Downloads a model each time: 0 is 590 MB, 1 is 205 MB, 2 is 760 MB
+node tests/laughter.ts   Laughter search; downloads 60 MB each time. Set LAUGH to a file with a real laugh to check that it is recognised
 node tests/projects.ts   Saving tests only: reload, reconnect, wrong file, two tabs, failed save
 node tests/e2e.ts <recording> <start seconds>     Same, with a recording made from the test's flash-and-beep pattern
 ```
 
 With Node 22, set `NODE_OPTIONS="--experimental-strip-types --no-warnings"` to run the tests. Build first.
 
-The e2e test compares preview pixels with the exported file, checks audio sync, cancellation and that no external request is made. Run it after any change to `engine`, `core` or `renderer`. Last results on Windows 11 with an RTX 4060 laptop: all suites pass; export about 190 frames/s, preview and export match at 33–49 dB, sound within 6 ms, English transcription 100% of the words. Earlier results (Chrome on M3 Pro): with the current player, MP4, MKV, VP9 WebM and silent recordings passed, and the timeline test passed on a 5.9 GB MP4 with 5 s between keyframes (no pause over 34 ms at a cut, slowest seek about 0.8 s). Before the player was rebuilt, a 6.5 GB MP4 at 1h07m, 1440p WebM and the save dialog also passed; preview and export matched at about 36–37 dB with under 1% colour difference; export moved audio by 7 ms at most; Chrome peaked near 1.2 GB across all processes. The save dialog, open dialog and the browser's file permission prompt were stubbed, and only synthetic footage has been used.
+The e2e test compares preview pixels with the exported file, checks audio sync, cancellation and that no external request is made. `tests/session.ts` holds what `features`, `editing` and `checks` share. Run at most two suites, or about six parts, at the same time: with twelve pages open, playback falls behind and tests time out. A label that contains another one ("Resize" and "Size") breaks the tests' `getByLabel`. Run it after any change to `engine`, `core` or `renderer`. Last results on Windows 11 with an RTX 4060 laptop: all suites pass; export about 190 frames/s, preview and export match at 33–49 dB, sound within 6 ms, English transcription 100% of the words (205 MB model). Earlier results (Chrome on M3 Pro): with the current player, MP4, MKV, VP9 WebM and silent recordings passed, and the timeline test passed on a 5.9 GB MP4 with 5 s between keyframes (no pause over 34 ms at a cut, slowest seek about 0.8 s). Before the player was rebuilt, a 6.5 GB MP4 at 1h07m, 1440p WebM and the save dialog also passed; preview and export matched at about 36–37 dB with under 1% colour difference; export moved audio by 7 ms at most; Chrome peaked near 1.2 GB across all processes. The save dialog, open dialog and the browser's file permission prompt were stubbed, and only synthetic footage has been used.
 
 ## Deployment
 
@@ -196,55 +226,63 @@ Section numbers 4–19 follow the original specification; 20 covers the web depl
 
 ## 4. Editor layout
 - [x] Toolbar: project name, new, open, delete, save, autosave indicator, undo/redo, output settings, export
-- [x] Tabs: project, layout, effects, text, audio
-- [ ] Resizable side panels, context menus (track menus only)
-- [~] Media items show duration, resolution, size — no thumbnail or file type
+- [x] Tabs: project, media, layout, effects, text, audio
+- [x] Resizable side panels; right-click menus on clips, tracks, media, highlights and the picture
+- [x] Media library: videos, sounds and images with thumbnails, search and filters
+- [x] Media items show duration, resolution, size and file type
 - [x] Source monitor with in/out points, frame stepping, go to time
-- [~] Program monitor — single and dual, quality, safe areas: only quality and "without effects" checked; no fullscreen
+- [x] Program monitor: single and dual, quality, "without effects", safe areas, full screen
 - [x] Direct manipulation: gameplay, facecam crop, text and images, divider between layers
-- [ ] Rotate handle on the picture (rotation is in the inspector)
+- [x] Rotate handle on the picture
 - [x] Inspector: position, size, scale, rotation, opacity, corners, border, shadow, blend, mirror, speed, color, volume, effect settings, keyframes
-- [ ] Per-axis scale, anchor point
-- [x] Adjustable-height timeline panel
+- [x] Per-axis scale, anchor point
+- [x] Adjustable-height timeline panel; tracks scroll up and down under a fixed ruler
+- [x] Status bar: length, output size, clips, selection, recording details, save state. It also keeps the timeline off the bottom edge, where some browsers show things over the page
 
 ## 5. Large files
 - [x] Import by reference, with editing available immediately (tested to 6.5 GB; 10–20 GB not tested)
 - [x] Random-access reading and seeking; fallback file selection; relink missing media
 - [x] Progressive thumbnails; chunked waveforms; virtualised timeline
-- [ ] Proxy generation and proxy/original switching
+- [x] Light copies (proxies) of the parts in use, and switching between them and the original
 - [~] Cache with eviction — thumbnails and waveforms, in memory only
-- [~] Background work shows progress and can be stopped — no single task list
+- [x] Background work shows progress and can be stopped, all in the status bar
 
 ## 6. Timeline
 - [x] Tracks for facecam, gameplay, audio, text and images, effects, layout changes
 - [x] Tracks: hide, mute
-- [~] Tracks: add, rename, reorder, duplicate, remove, lock, solo, height — not checked
+- [x] Tracks: add, rename, reorder, duplicate, remove, lock, solo, height
 - [x] Drag to move within a track, with snapping
-- [~] Drag between tracks — not checked; adding footage uses the marked range, not dragging from media
+- [x] Drag between tracks of the same kind
+- [x] Add other videos: "Add to Short" on a media item (marked part or whole, at the playhead), or drop video files on the timeline
+- [x] Drag videos, sounds and images from the Media tab, sounds from the Audio tab, or sound and image files from disk, to the timeline
+- [x] Move tool (A) and blade tool (B); X cuts at the playhead, Z and C ripple trim to the next or previous cut
+- [x] Clips slide and fade when an edit moves or removes them
 - [x] Split, trim, delete; ripple trim and delete; gap removal
 - [x] Copy, paste, duplicate; slip (Alt+drag)
-- [ ] Slide editing, compound clips, groups separate from links
+- [x] Slide editing (U), compound clips, groups separate from links
 - [x] Multi-select, link/unlink; zoom, scrolling, frame stepping, scrubbing
 - [x] Markers
-- [~] Loop playback — not checked
+- [x] Loop playback
 - [x] Bounded undo/redo; thumbnails and waveforms inside clips
 
 ## 7. Audio/video separation
 - [x] Detach (Unlink) and remove original audio; link again
-- [ ] Restore original audio after a reload
+- [x] Restore original audio after a reload
 - [x] Duplicating for facecam copies video only
 - [x] Linked edits: split, trim, move, speed
 
 ## 8. Facecam Studio (highest priority)
 - [x] One-click Create Shorts Layout; the crop is reused for later Shorts, and across recordings through templates
 - [x] Facecam crop: draw, move, resize, exact pixel values
-- [ ] Crop aspect lock
+- [x] Crop aspect lock
 - [x] Facecam style: rounded corners, circle, border, shadow, mirror, zoom
 - [x] Gameplay framing: fill, whole picture on blur, position and zoom (100–400%), per clip or whole Short, camera keyframes
-- [x] Background: blurred or a color
+- [x] Background: blurred, a color, or one of six moving backdrops with own colors and speed
+- [x] Gameplay edge that melts into the background (`look.fade`; only edges inside the canvas soften)
 - [x] Hide embedded facecam: move away, blur, pixelate, cover (pixelate checked)
-- [x] Eleven layouts: top 25/75, 30/70, 40/60; bottom 25/75, 30/70; equal; fullscreen gameplay and facecam; floating; circular; on blur
-- [x] Draggable divider
+- [x] Sixteen layouts: top 25/75, 30/70, 40/60; bottom 25/75, 30/70; equal; fullscreen gameplay and facecam; floating; circular; on blur; five with a floating facecam and lowered gameplay on a backdrop
+- [x] Floating facecam: drag it to move, drag its sides or corners to resize (every clip that shares its place changes)
+- [x] Draggable divider; with a floating facecam it moves only the edge of the gameplay
 - [x] Save, apply and star templates
 
 ## 9. Dynamic layout switching
@@ -252,44 +290,50 @@ Section numbers 4–19 follow the original specification; 20 covers the web depl
 
 ## 10. Effects
 - [x] 34 effects and transitions, applied at the playhead, stacked, moved and removed on the timeline; intensity, target, length, and speed and direction where they apply
-- [ ] Animated previews
-- [~] Six combos with sounds (Funny checked); saving your own — not checked
+- [x] Choose where effects go: automatic, facecam, gameplay or both; also for quick reactions and combos
+- [x] Animated previews when pointing at an effect
+- [x] Six combos
+- [x] Saving your own combos
+- [x] Effects, built-in combos and quick reactions change only the picture; sounds are added from the Audio tab
 - [x] Speed 0.25–4×, freeze frame
-- [ ] Reverse, speed curves
+- [x] Reverse, speed curves
 
 ## 11. Quick reaction mode
 - [x] Keys 1–0 during playback: facecam zoom, hit, shake, freeze, fullscreen facecam, normal layout, dramatic zoom, funny combo, text, marker
-- [~] Changing the keys — not checked
+- [x] Changing the keys
 
 ## 12. Keyframes
 - [x] Move, scale, rotation, opacity, camera, volume, effect strength (scale checked)
 - [x] Linear, ease in/out/both, hold, bounce, elastic
-- [~] Copy and paste between clips — not checked
-- [ ] Custom Bézier; visual curve editor
+- [x] Copy and paste between clips
+- [x] Custom Bézier; visual curve editor
 
 ## 13. Audio
 - [x] Mixer: volume, pan, mute, meters with clipping warning, master volume
+- [x] Volume line on sound clips: drag up or down (Shift for small steps), double-click for 100%; selected clips change together
 - [x] Fades, volume keyframes, normalise, noise reduction, cut out silence
-- [~] Solo, limiter, bass, clarity, rumble and hiss filters, compressor — not checked by measurement
+- [x] Solo, limiter, bass, clarity, rumble and hiss filters, compressor (each measured in the exported file)
 - [x] Ducking under the original sound
-- [~] Speech-aware ducking from captions — not checked
-- [x] 22 built-in sounds, search, preview, favourites, your own files
+- [x] Speech-aware ducking from captions
+- [x] Your own sound collection in every project, grouped, with subscriptions kept apart; search, preview, favourites (checked with 212 real files)
+- [~] CC0 sounds from the internet: Openverse checked against the real service; Freesound only against a stand-in, as it needs a key
 
 ## 14. Captions
 - [~] Local transcription: English checked; Malayalam, Tamil, Hindi and mixed speech unproven on real clips
 - [x] Edit words, remove captions; timing follows the recording
-- [ ] Dragging word timing by hand
+- [x] Dragging word timing by hand
 - [x] Malayalam, Tamil and Devanagari shaping with suitable fonts
 - [x] Six styles, five word modes, animations, colors, outline, box, shadow, height, own fonts, emoji
 - [x] Burn-in; SRT and VTT export; SRT and VTT import
-- [~] Safe areas shown over the preview — fixed, not adjustable
+- [x] Safe areas shown over the preview, adjustable
 
 ## 15. Highlight manager
 - [x] Named regions with duration
-- [~] Color, notes, tags, search, longer or shorter by seconds — not checked
+- [x] Color, notes, tags, search, longer or shorter by seconds
 - [x] Suggestions from loud moments
 - [~] Suggestions from chat replay and spoken keywords — unit tests only
-- [ ] Suggestions from laughter or picture changes
+- [x] Suggestions from big changes in the picture
+- [~] Suggestions from laughter — runs, and talking or a beep is not called laughter; not tried on a real laugh, so the 0.3 threshold in `suggest.ts` is a guess
 - [~] Searchable transcript, whole recording — not checked on a long one
 
 ## 16. Multiple Shorts
@@ -299,21 +343,22 @@ Section numbers 4–19 follow the original specification; 20 covers the web depl
 
 ## 17. Standard editing
 - [x] Image overlays with transparency, second footage on top, text layers, custom fonts
-- [~] Animated GIF — not checked
+- [x] Animated GIF
 - [x] Color, filters, LUTs, chroma key, background blur
-- [ ] Free-form masks
+- [x] Free-form masks: box, oval, diamond or drawn by hand; soft edge, inverted
 - [x] Transitions at cuts; fades
-- [~] Canvas 9:16; 4:5, 1:1 and 16:9 — only 9:16 checked
+- [x] Canvas 9:16, 4:5, 1:1 and 16:9
 
 ## 18. Shortcuts
-- [x] Space, arrows, I/O, S, Delete, Shift+Delete, M, F, +/-, Escape; ignored while typing
+- [x] Space, arrows, I/O, X or S, Z, C, A, B, Delete, Shift+Delete, M, F, +/-, Escape; ignored while typing
 - [x] Cmd/Ctrl: S, Z, Shift+Z, C, V, X, D
-- [~] J/K/L, H, G — not checked
-- [~] Shortcut manager; Windows and macOS names — not checked
+- [x] J/K/L, H, G
+- [x] Shortcut manager
+- [~] macOS key names — not checked
 
 ## 19. Export
 - [x] H.264 MP4 with AAC, streamed to disk; H.265, AV1 and WebM where the browser can encode them
-- [x] 720p, 1080p, 1440p (1440p not checked); half frame rate; three quality levels
+- [x] 720p, 1080p, 1440p; half frame rate; three quality levels
 - [x] Encoder check with a clear message; progress, time left, size estimate, cancel
 - [x] Batch export into one folder
 
@@ -323,7 +368,7 @@ Section numbers 4–19 follow the original specification; 20 covers the web depl
 - [x] Unsupported-browser message; diagnostics (codecs, WebGPU, storage)
 - [x] Local project storage, autosave, reopening after a reload or crash
 - [x] Project file export and import
-- [ ] Proxies at 360p, 480p, 720p
+- [x] Light copies at 360p, 480p, 720p (360p checked)
 - [x] Opens offline, installable
-- [~] Update notice — not checked
+- [x] Update notice
 - [ ] Optional accounts, project sync, cloud media storage
